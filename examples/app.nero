@@ -1,0 +1,6 @@
+type App {
+    name: str
+    replicas: int = 1
+}
+
+emit App { name: "web", replicas: 5 }
