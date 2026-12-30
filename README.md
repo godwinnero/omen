@@ -46,5 +46,4 @@ One definition produces every environment. From `examples/k8s.nero`:
 ## Limits
 - Only targets the `kind-omen` context
 - Drift detection covers only fields the config sets
-- Resources from a failed apply are not tracked until an apply succeeds
 - No rollback yet

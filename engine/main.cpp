@@ -10,6 +10,7 @@
 #include <vector>
 namespace fs = std::filesystem;
 using Args = std::vector<std::string>;
+using Set = std::set<std::string>;
 
 int run(const Args& args, const std::string& out = "") {
     std::cout << std::flush;
@@ -34,15 +35,51 @@ Args kube(const Args& rest) {
     return a;
 }
 
-// Each entry is "Kind name [namespace]"
-bool resources(const std::string& yaml, std::set<std::string>& out) {
-    if (!fs::exists(yaml) || fs::file_size(yaml) == 0) return true;
-    std::string list = yaml + ".list";
-    int code = run(kube({"create", "--dry-run=client", "-f", yaml, "-o",
-        "jsonpath={.kind} {.metadata.name} {.metadata.namespace}{\"\\n\"}"}), list);
-    std::ifstream in(list);
+std::string tmp(const std::string& base, const std::string& ext) {
+    return base + "." + std::to_string(getpid()) + ext;
+}
+
+Set readLines(const std::string& path) {
+    Set out;
+    std::ifstream in(path);
     for (std::string line; std::getline(in, line);)
         if (!line.empty()) out.insert(line);
+    return out;
+}
+
+bool writeLines(const std::string& path, const Set& lines) {
+    std::string part = tmp(path, ".part");
+    std::ofstream out(part);
+    for (auto& l : lines) out << l << "\n";
+    out.close();
+    std::error_code ec;
+    if (out) fs::rename(part, path, ec);
+    if (!out || ec) std::cerr << "could not write " << path << "\n";
+    return out && !ec;
+}
+
+std::string currentNamespace(const std::string& base) {
+    std::string path = tmp(base, ".next.ns");
+    run(kube({"config", "view", "--minify", "-o", "jsonpath={..namespace}"}), path);
+    std::ifstream in(path);
+    std::string ns;
+    in >> ns;
+    fs::remove(path);
+    return ns.empty() ? "default" : ns;
+}
+
+// Each entry is "Kind name namespace"
+bool resources(const std::string& yaml, const std::string& defaultNs, Set& out) {
+    if (!fs::exists(yaml) || fs::file_size(yaml) == 0) return true;
+    std::string list = tmp(yaml, ".list");
+    int code = run(kube({"create", "--dry-run=client", "-f", yaml, "-o",
+        "jsonpath={.kind} {.metadata.name} {.metadata.namespace}{\"\\n\"}"}), list);
+    for (auto& line : readLines(list)) {
+        std::istringstream in(line);
+        std::string kind, name, ns;
+        in >> kind >> name >> ns;
+        out.insert(kind + " " + name + " " + (ns.empty() ? defaultNs : ns));
+    }
     fs::remove(list);
     return code == 0;
 }
@@ -51,23 +88,25 @@ Args target(const std::string& verb, const std::string& res) {
     std::istringstream in(res);
     std::string kind, name, ns;
     in >> kind >> name >> ns;
-    Args a;
-    if (verb == "delete") a = {"delete", kind, name, "--ignore-not-found"};
-    else a = {"rollout", "status", kind + "/" + name, "--timeout=120s"};
-    if (!ns.empty()) { a.push_back("-n"); a.push_back(ns); }
-    return kube(a);
+    if (verb == "delete")
+        return kube({"delete", kind, name, "-n", ns, "--ignore-not-found"});
+    return kube({"rollout", "status", kind + "/" + name, "-n", ns, "--timeout=120s"});
 }
 
-int deploy(const std::string& cmd, const std::string& next, const std::string& state) {
-    std::set<std::string> now, before;
-    if (!resources(next, now) || !resources(state, before)) return 2;
+int deploy(const std::string& cmd, const std::string& file, const std::string& next) {
+    std::string state = file + ".applied.yaml";
+    std::string tracked = file + ".applied.list";
+    std::string ns = currentNamespace(file);
+
+    Set now, before = readLines(tracked);
+    if (!resources(next, ns, now) || !resources(state, ns, before)) return 2;
 
     int diff = now.empty() ? 0 : run(kube({"diff", "-f", next}));
     if (diff > 1) return 2;
 
-    Args gone;
+    Set gone;
     for (auto& r : before)
-        if (!now.count(r)) gone.push_back(r);
+        if (!now.count(r)) gone.insert(r);
     for (auto& r : gone) std::cout << "will delete: " << r << "\n";
 
     bool changes = diff == 1 || !gone.empty();
@@ -80,19 +119,26 @@ int deploy(const std::string& cmd, const std::string& next, const std::string& s
         std::getline(std::cin, answer);
         if (answer != "yes") { std::cout << "cancelled\n"; return 1; }
     }
-    if (!now.empty() && run(kube({"apply", "-f", next})) != 0) return 2;
+
+    // Record what may get created before touching the cluster
+    Set all = before;
+    all.insert(now.begin(), now.end());
+    if (!writeLines(tracked, all)) return 2;
+
+    if (diff == 1 && run(kube({"apply", "-f", next})) != 0) return 2;
 
     for (auto& r : now) {
         std::string kind = r.substr(0, r.find(' '));
         if (kind != "Deployment" && kind != "StatefulSet" && kind != "DaemonSet") continue;
         if (run(target("rollout", r)) != 0) {
-            std::cerr << "rollout failed: " << r << " (state not saved)\n";
+            std::cerr << "rollout failed: " << r << "\n";
             return 2;
         }
     }
     for (auto& r : gone)
         if (run(target("delete", r)) != 0) return 2;
 
+    if (!writeLines(tracked, now)) return 2;
     fs::rename(next, state);
     std::cout << "done, state saved\n";
     return 0;
@@ -105,10 +151,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::string file = argv[2];
-    std::string next = file + ".next.yaml";
+    std::string next = tmp(file + ".next", ".yaml");
     int code = 2;
     if (run({"nero", "eval", "--yaml", file}, next) == 0)
-        code = deploy(cmd, next, file + ".applied.yaml");
+        code = deploy(cmd, file, next);
     fs::remove(next);
     return code;
 }

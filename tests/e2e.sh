@@ -7,7 +7,7 @@ F="$T/k8s.nero"
 cp examples/k8s.nero examples/k8s_schemas.nero "$T/"
 sed -i 's/\["dev", "staging", "prod"\]/["t1", "t2"]/' "$F"
 grep -q '\["t1", "t2"\]' "$F" || { echo "could not rename test envs"; exit 1; }
-trap '$K delete deploy,svc web-t1 web-t2 --ignore-not-found >/dev/null; rm -rf "$T"' EXIT
+trap '$K delete deploy,svc web-t1 web-t2 web-t3 --ignore-not-found >/dev/null; rm -rf "$T"' EXIT
 
 fail=0
 check() { # name, expected exit code, command
@@ -33,4 +33,15 @@ check "replicas now 2"            0 "test \$($replicas) = 2"
 sed -i 's/\["t1", "t2"\]/["t1"]/' "$F"
 check "apply deletes t2"          0 "echo yes | ./omen apply $F"
 check "t2 is gone"                1 "$K get deploy web-t2"
+
+sed -i 's/^  name: web-t1$/&\n  namespace: default/' "$F.applied.yaml"
+check "explicit namespace is the same resource" 0 "./omen plan $F"
+
+cp "$F" "$T/good.nero"; cp "$T/k8s_schemas.nero" "$T/good_schemas"
+sed -i 's/\["t1"\]/["t1", "t3"]/' "$F"
+sed -i 's/nero-demo-web:1\.0\.0/nero-demo-web:missing/' "$F" "$T/k8s_schemas.nero"
+check "failed rollout is reported"  2 "echo yes | ./omen apply $F"
+cp "$T/good.nero" "$F"; cp "$T/good_schemas" "$T/k8s_schemas.nero"
+check "apply cleans up after failure" 0 "echo yes | ./omen apply $F"
+check "t3 is gone"                  1 "$K get deploy web-t3"
 exit $fail
