@@ -1,2 +1,4 @@
 omen
 *.applied.nero
+*.applied.json
+*.next.json

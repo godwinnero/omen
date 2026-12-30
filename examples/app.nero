@@ -3,4 +3,4 @@ type App {
     replicas: int = 1
 }
 
-emit App { name: "web", replicas: 5 }
+emit App { name: "web", replicas: 3 }

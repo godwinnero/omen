@@ -1,9 +1,24 @@
-#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 namespace fs = std::filesystem;
+
+int run(std::vector<const char*> args, const char* out = nullptr) {
+    args.push_back(nullptr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (out && !freopen(out, "w", stdout)) _exit(2);
+        execvp(args[0], const_cast<char* const*>(args.data()));
+        perror(args[0]);
+        _exit(2);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status)) return 2;
+    return WEXITSTATUS(status);
+}
 
 int main(int argc, char** argv) {
     std::string cmd = argc == 3 ? argv[1] : "";
@@ -11,22 +26,21 @@ int main(int argc, char** argv) {
         std::cerr << "usage: omen plan|apply <file.nero>\n";
         return 2;
     }
-    std::string file = argv[2];
-    std::string state = file + ".applied.nero";
+    std::string state = std::string(argv[2]) + ".applied.json";
+    std::string next = std::string(argv[2]) + ".next.json";
 
+    if (run({"nero", "eval", argv[2]}, next.c_str()) != 0) {
+        fs::remove(next);
+        return 2;
+    }
     if (cmd == "apply") {
-        std::error_code ec;
-        fs::copy_file(file, state, fs::copy_options::overwrite_existing, ec);
-        if (ec) { std::cerr << ec.message() << "\n"; return 2; }
+        fs::rename(next, state);
         std::cout << "state saved (nothing deployed)\n";
         return 0;
     }
-    if (!fs::exists(state)) {
-        std::cout << "no saved state, everything is new:\n" << std::flush;
-        execlp("nero", "nero", "eval", file.c_str(), (char*)nullptr);
-    } else {
-        execlp("nero", "nero", "diff", state.c_str(), file.c_str(), (char*)nullptr);
-    }
-    std::perror("could not run nero");
-    return 2;
+    std::string old = fs::exists(state) ? state : "/dev/null";
+    int code = run({"diff", "-u", old.c_str(), next.c_str()});
+    fs::remove(next);
+    if (code == 0) std::cout << "no changes\n";
+    return code;
 }
