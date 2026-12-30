@@ -1,16 +1,24 @@
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 namespace fs = std::filesystem;
 using Args = std::vector<std::string>;
 using Set = std::set<std::string>;
+
+std::string context = "kind-omen";
 
 int run(const Args& args, const std::string& out = "") {
     std::cout << std::flush;
@@ -30,58 +38,70 @@ int run(const Args& args, const std::string& out = "") {
 }
 
 Args kube(const Args& rest) {
-    Args a{"kubectl", "--context", "kind-omen"};
+    Args a{"kubectl", "--context", context};
     a.insert(a.end(), rest.begin(), rest.end());
     return a;
 }
 
-std::string tmp(const std::string& base, const std::string& ext) {
-    return base + "." + std::to_string(getpid()) + ext;
+std::string slurp(const fs::path& p) {
+    std::ifstream in(p);
+    std::ostringstream s;
+    s << in.rdbuf();
+    return s.str();
 }
 
-Set readLines(const std::string& path) {
-    Set out;
-    std::ifstream in(path);
-    for (std::string line; std::getline(in, line);)
-        if (!line.empty()) out.insert(line);
+// Write to a temp file, then rename, so state is never half written
+void save(const fs::path& p, const std::string& text) {
+    fs::path part = p.string() + "." + std::to_string(getpid()) + ".part";
+    std::ofstream out(part);
+    out << text;
+    out.close();
+    if (!out) throw std::runtime_error("could not write " + p.string());
+    fs::rename(part, p);
+}
+
+Set lines(const fs::path& p) {
+    Set s;
+    std::ifstream in(p);
+    for (std::string l; std::getline(in, l);)
+        if (!l.empty()) s.insert(l);
+    return s;
+}
+
+std::string join(const Set& s) {
+    std::string out;
+    for (auto& l : s) out += l + "\n";
     return out;
 }
 
-bool writeLines(const std::string& path, const Set& lines) {
-    std::string part = tmp(path, ".part");
-    std::ofstream out(part);
-    for (auto& l : lines) out << l << "\n";
-    out.close();
-    std::error_code ec;
-    if (out) fs::rename(part, path, ec);
-    if (!out || ec) std::cerr << "could not write " << path << "\n";
-    return out && !ec;
+std::string query(const fs::path& dir, const std::string& path) {
+    fs::path out = dir / ("query." + std::to_string(getpid()));
+    int code = run(kube({"config", "view", "--minify", "-o", "jsonpath=" + path}), out);
+    std::string text = slurp(out);
+    fs::remove(out);
+    if (code != 0) throw std::runtime_error("cannot read context " + context);
+    return text;
 }
 
-std::string currentNamespace(const std::string& base) {
-    std::string path = tmp(base, ".next.ns");
-    run(kube({"config", "view", "--minify", "-o", "jsonpath={..namespace}"}), path);
-    std::ifstream in(path);
-    std::string ns;
-    in >> ns;
-    fs::remove(path);
-    return ns.empty() ? "default" : ns;
-}
-
-// Each entry is "Kind name namespace"
-bool resources(const std::string& yaml, const std::string& defaultNs, Set& out) {
-    if (!fs::exists(yaml) || fs::file_size(yaml) == 0) return true;
-    std::string list = tmp(yaml, ".list");
-    int code = run(kube({"create", "--dry-run=client", "-f", yaml, "-o",
-        "jsonpath={.kind} {.metadata.name} {.metadata.namespace}{\"\\n\"}"}), list);
-    for (auto& line : readLines(list)) {
+// Each entry is "kind.group name namespace"
+Set resources(const fs::path& dir, const fs::path& yaml, const std::string& defaultNs) {
+    Set result;
+    if (!fs::exists(yaml) || fs::file_size(yaml) == 0) return result;
+    fs::path out = dir / ("list." + std::to_string(getpid()));
+    int code = run(kube({"create", "--dry-run=client", "-f", yaml.string(), "-o",
+        "jsonpath={.apiVersion} {.kind} {.metadata.name} {.metadata.namespace}{\"\\n\"}"}), out);
+    for (auto& line : lines(out)) {
         std::istringstream in(line);
-        std::string kind, name, ns;
-        in >> kind >> name >> ns;
-        out.insert(kind + " " + name + " " + (ns.empty() ? defaultNs : ns));
+        std::string api, kind, name, ns;
+        in >> api >> kind >> name >> ns;
+        std::transform(kind.begin(), kind.end(), kind.begin(), ::tolower);
+        auto slash = api.find('/');
+        if (slash != std::string::npos) kind += "." + api.substr(0, slash);
+        result.insert(kind + " " + name + " " + (ns.empty() ? defaultNs : ns));
     }
-    fs::remove(list);
-    return code == 0;
+    fs::remove(out);
+    if (code != 0) throw std::runtime_error("could not list resources in " + yaml.string());
+    return result;
 }
 
 Args target(const std::string& verb, const std::string& res) {
@@ -93,15 +113,45 @@ Args target(const std::string& verb, const std::string& res) {
     return kube({"rollout", "status", kind + "/" + name, "-n", ns, "--timeout=120s"});
 }
 
-int deploy(const std::string& cmd, const std::string& file, const std::string& next) {
-    std::string state = file + ".applied.yaml";
-    std::string tracked = file + ".applied.list";
-    std::string ns = currentNamespace(file);
+std::vector<int> versions(const fs::path& dir) {
+    std::vector<int> v;
+    if (fs::exists(dir / "history"))
+        for (auto& e : fs::directory_iterator(dir / "history"))
+            if (e.path().extension() == ".yaml") v.push_back(std::stoi(e.path().stem()));
+    std::sort(v.begin(), v.end());
+    return v;
+}
 
-    Set now, before = readLines(tracked);
-    if (!resources(next, ns, now) || !resources(state, ns, before)) return 2;
+fs::path version(const fs::path& dir, int n) {
+    return dir / "history" / (std::to_string(n) + ".yaml");
+}
 
-    int diff = now.empty() ? 0 : run(kube({"diff", "-f", next}));
+int history(const fs::path& dir) {
+    std::string current = slurp(dir / "current.yaml");
+    for (int n : versions(dir)) {
+        struct stat st{};
+        stat(version(dir, n).c_str(), &st);
+        char when[32];
+        strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", localtime(&st.st_mtime));
+        std::cout << n << "  " << when
+                  << (slurp(version(dir, n)) == current ? "  current" : "") << "\n";
+    }
+    return 0;
+}
+
+int deploy(bool planOnly, const fs::path& dir, const fs::path& next,
+           const fs::path& legacy, const std::string& source) {
+    std::string ns = query(dir, "{..namespace}");
+    if (ns.empty()) ns = "default";
+
+    Set now = resources(dir, next, ns);
+    Set before = lines(dir / "tracked.list");
+    fs::path current = dir / "current.yaml";
+    bool fresh = !fs::exists(dir / "tracked.list");
+    Set old = resources(dir, fresh ? legacy : current, ns);
+    before.insert(old.begin(), old.end());
+
+    int diff = now.empty() ? 0 : run(kube({"diff", "-f", next.string()}));
     if (diff > 1) return 2;
 
     Set gone;
@@ -111,25 +161,27 @@ int deploy(const std::string& cmd, const std::string& file, const std::string& n
 
     bool changes = diff == 1 || !gone.empty();
     if (!changes) std::cout << "no changes\n";
-    if (cmd == "plan") return changes ? 1 : 0;
+    if (planOnly) return changes ? 1 : 0;
 
     if (changes) {
-        std::cout << "apply these changes? (yes/no) " << std::flush;
+        std::cout << "cluster: " << context << " ("
+                  << query(dir, "{.clusters[0].cluster.server}") << ")\n"
+                  << "apply these changes? (yes/no) " << std::flush;
         std::string answer;
         std::getline(std::cin, answer);
         if (answer != "yes") { std::cout << "cancelled\n"; return 1; }
     }
 
-    // Record what may get created before touching the cluster
     Set all = before;
     all.insert(now.begin(), now.end());
-    if (!writeLines(tracked, all)) return 2;
+    save(dir / "tracked.list", join(all));
+    if (!source.empty()) save(dir / "source", source);
 
-    if (diff == 1 && run(kube({"apply", "-f", next})) != 0) return 2;
+    if (diff == 1 && run(kube({"apply", "-f", next.string()})) != 0) return 2;
 
     for (auto& r : now) {
-        std::string kind = r.substr(0, r.find(' '));
-        if (kind != "Deployment" && kind != "StatefulSet" && kind != "DaemonSet") continue;
+        if (r.rfind("deployment.apps ", 0) && r.rfind("statefulset.apps ", 0) &&
+            r.rfind("daemonset.apps ", 0)) continue;
         if (run(target("rollout", r)) != 0) {
             std::cerr << "rollout failed: " << r << "\n";
             return 2;
@@ -138,23 +190,76 @@ int deploy(const std::string& cmd, const std::string& file, const std::string& n
     for (auto& r : gone)
         if (run(target("delete", r)) != 0) return 2;
 
-    if (!writeLines(tracked, now)) return 2;
-    fs::rename(next, state);
+    std::string text = slurp(next);
+    save(current, text);
+    save(dir / "tracked.list", join(now));
+    auto v = versions(dir);
+    if (v.empty() || slurp(version(dir, v.back())) != text) {
+        fs::create_directories(dir / "history");
+        save(version(dir, v.empty() ? 1 : v.back() + 1), text);
+    }
     std::cout << "done, state saved\n";
     return 0;
 }
 
-int main(int argc, char** argv) {
-    std::string cmd = argc == 3 ? argv[1] : "";
-    if (cmd != "plan" && cmd != "apply") {
-        std::cerr << "usage: omen plan|apply <file.nero>\n";
+int usage() {
+    std::cerr << "usage: omen [--context C] [--name N] plan|apply|history <file.nero>\n"
+              << "       omen [--context C] [--name N] rollback <file.nero> <version>\n";
+    return 2;
+}
+
+int main(int argc, char** argv) try {
+    std::string name;
+    Args a;
+    for (int i = 1; i < argc; i++) {
+        std::string s = argv[i];
+        if ((s == "--context" || s == "--name") && i + 1 < argc)
+            (s == "--context" ? context : name) = argv[++i];
+        else a.push_back(s);
+    }
+    if (a.size() < 2) return usage();
+    std::string cmd = a[0], file = a[1];
+    bool rollback = cmd == "rollback";
+    if (a.size() != (rollback ? 3u : 2u)) return usage();
+    if (!rollback && cmd != "plan" && cmd != "apply" && cmd != "history") return usage();
+    if (name.empty()) name = fs::path(file).stem();
+
+    const char* env = getenv("OMEN_HOME");
+    const char* home = getenv("HOME");
+    fs::path root = env ? fs::path(env) : fs::path(home ? home : ".") / ".omen";
+    fs::path dir = root / context / name;
+    fs::create_directories(dir);
+
+    // Refuse to share state between two different configs
+    std::string source = fs::weakly_canonical(file).string();
+    std::string known = slurp(dir / "source");
+    if (!known.empty() && known != source && fs::exists(known)) {
+        std::cerr << "name '" << name << "' belongs to " << known << ", use --name\n";
         return 2;
     }
-    std::string file = argv[2];
-    std::string next = tmp(file + ".next", ".yaml");
+    if (cmd == "history") return history(dir);
+
+    if (cmd != "plan") {
+        int fd = open((dir / "lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            std::cerr << "another omen run holds the lock for " << name << "\n";
+            return 2;
+        }
+    }
+
+    fs::path next = dir / ("next." + std::to_string(getpid()) + ".yaml");
     int code = 2;
-    if (run({"nero", "eval", "--yaml", file}, next) == 0)
-        code = deploy(cmd, file, next);
+    if (rollback) {
+        fs::path old = version(dir, std::stoi(a[2]));
+        if (!fs::exists(old)) { std::cerr << "no such version\n"; return 2; }
+        fs::copy_file(old, next, fs::copy_options::overwrite_existing);
+        code = deploy(false, dir, next, file + ".applied.yaml", "");
+    } else if (run({"nero", "eval", "--yaml", file}, next) == 0) {
+        code = deploy(cmd == "plan", dir, next, file + ".applied.yaml", source);
+    }
     fs::remove(next);
     return code;
+} catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << "\n";
+    return 2;
 }

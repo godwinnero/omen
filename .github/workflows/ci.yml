@@ -1,0 +1,24 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: godwinnero/nero-lang
+          path: nero-lang
+      - name: Build nero
+        run: |
+          g++ -std=c++20 -O2 -o "$RUNNER_TEMP/nero" nero-lang/src/main.cpp
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: omen
+      - name: Build and test
+        run: |
+          docker build -t nero-demo-web:1.0.0 demo
+          kind load docker-image nero-demo-web:1.0.0 --name omen
+          make
+          tests/e2e.sh

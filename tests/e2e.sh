@@ -3,6 +3,7 @@ set -u
 cd "$(dirname "$0")/.."
 K="kubectl --context kind-omen"
 T=$(mktemp -d)
+export OMEN_HOME="$T/state"
 F="$T/k8s.nero"
 cp examples/k8s.nero examples/k8s_schemas.nero "$T/"
 sed -i 's/\["dev", "staging", "prod"\]/["t1", "t2"]/' "$F"
@@ -34,7 +35,7 @@ sed -i 's/\["t1", "t2"\]/["t1"]/' "$F"
 check "apply deletes t2"          0 "echo yes | ./omen apply $F"
 check "t2 is gone"                1 "$K get deploy web-t2"
 
-sed -i 's/^  name: web-t1$/&\n  namespace: default/' "$F.applied.yaml"
+sed -i 's/^  name: web-t1$/&\n  namespace: default/' "$OMEN_HOME/kind-omen/k8s/current.yaml"
 check "explicit namespace is the same resource" 0 "./omen plan $F"
 
 cp "$F" "$T/good.nero"; cp "$T/k8s_schemas.nero" "$T/good_schemas"
@@ -44,4 +45,11 @@ check "failed rollout is reported"  2 "echo yes | ./omen apply $F"
 cp "$T/good.nero" "$F"; cp "$T/good_schemas" "$T/k8s_schemas.nero"
 check "apply cleans up after failure" 0 "echo yes | ./omen apply $F"
 check "t3 is gone"                  1 "$K get deploy web-t3"
+
+sed -i 's/else { 2 }/else { 3 }/' "$F"
+check "apply a new version"   0 "echo yes | ./omen apply $F"
+prev=$(./omen history "$F" | tail -n 2 | head -n 1 | awk '{print $1}')
+check "rollback works"        0 "echo yes | ./omen rollback $F $prev"
+check "replicas back to 2"    0 "test \$($replicas) = 2"
+check "second run is locked"  2 "flock $OMEN_HOME/kind-omen/k8s/lock ./omen apply $F"
 exit $fail

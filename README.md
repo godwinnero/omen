@@ -43,7 +43,14 @@ One definition produces every environment. From `examples/k8s.nero`:
 ## Tests
     make && tests/e2e.sh
 
+## History and rollback
+    omen history examples/k8s.nero
+    omen rollback examples/k8s.nero 1
+
+State lives in `~/.omen/<context>/<name>`. The name is the file name; override it with `--name`, and pick a cluster with `--context` (default `kind-omen`).
+
 ## Limits
-- Only targets the `kind-omen` context
+- Rollback restores Kubernetes config only, not data or overwritten image tags
 - Drift detection covers only fields the config sets
-- No rollback yet
+- Locks are local to one machine
+- After renaming a config, pass `--name <old name>`
