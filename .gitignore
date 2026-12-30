@@ -1,3 +1,5 @@
 omen
 *.applied.*
 *.next.*
+dashboard/node_modules/
+dashboard/dist/
