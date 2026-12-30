@@ -26,16 +26,17 @@ int main(int argc, char** argv) {
         std::cerr << "usage: omen plan|apply <file.nero>\n";
         return 2;
     }
-    std::string state = std::string(argv[2]) + ".applied.json";
-    std::string next = std::string(argv[2]) + ".next.json";
+    std::string state = std::string(argv[2]) + ".applied.yaml";
+    std::string next = std::string(argv[2]) + ".next.yaml";
 
-    if (run({"nero", "eval", argv[2]}, next.c_str()) != 0) {
+    if (run({"nero", "eval", "--yaml", argv[2]}, next.c_str()) != 0) {
         fs::remove(next);
         return 2;
     }
     if (cmd == "apply") {
+        if (run({"kubectl", "--context", "kind-omen", "apply", "-f", next.c_str()}) != 0) return 2;
         fs::rename(next, state);
-        std::cout << "state saved (nothing deployed)\n";
+        std::cout << "applied, state saved\n";
         return 0;
     }
     std::string old = fs::exists(state) ? state : "/dev/null";
