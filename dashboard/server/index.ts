@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import express, { type Request, type Response, type NextFunction } from "express";
 import { runCommand, runOmen, runOmenConfirmed } from "./command.js";
@@ -137,6 +137,62 @@ app.get("/api/apps/:context/:name", async (req, res) => {
     res.json({ ...record.state, resources: tracked.split(/\r?\n/).map((line) => line.trim()).filter(Boolean), plan: { ...plan, token } });
   } catch (error) {
     res.status(500).json({ error: String(error) });
+  } finally {
+    active.delete(key);
+  }
+});
+
+app.get("/api/apps/:context/:name/config", async (req, res) => {
+  const record = await appState(req.params.context, req.params.name, res);
+  if (!record) return;
+  try {
+    const source = await realpath(record.state.source);
+    const info = await stat(source);
+    if (!info.isFile()) {
+      res.status(400).json({ error: "Config source is not a regular file" });
+      return;
+    }
+    res.json({ content: await readFile(source, "utf8") });
+  } catch {
+    res.status(404).json({ error: "Config source could not be read" });
+  }
+});
+
+app.put("/api/apps/:context/:name/config", async (req, res) => {
+  const record = await appState(req.params.context, req.params.name, res);
+  if (!record) return;
+  const key = keyOf(req.params.context, req.params.name);
+  if (!acquire(key, res)) return;
+  const { content, expectedContent } = req.body ?? {};
+  if (typeof content !== "string" || typeof expectedContent !== "string") {
+    res.status(400).json({ error: "Config content and expectedContent must be strings" });
+    active.delete(key);
+    return;
+  }
+  try {
+    const source = await realpath(record.state.source);
+    const info = await stat(source);
+    if (!info.isFile()) {
+      res.status(400).json({ error: "Config source is not a regular file" });
+      return;
+    }
+    const current = await readFile(source, "utf8");
+    if (current !== expectedContent) {
+      res.status(409).json({ error: "Config changed on disk. Reload it before saving." });
+      return;
+    }
+    const temporary = path.join(path.dirname(source), `.${path.basename(source)}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, content, { encoding: "utf8", mode: info.mode });
+      await rename(temporary, source);
+    } catch (error) {
+      await unlink(temporary).catch(() => undefined);
+      throw error;
+    }
+    plans.delete(key);
+    res.json({ content });
+  } catch (error) {
+    res.status(500).json({ error: `Could not save config: ${String(error)}` });
   } finally {
     active.delete(key);
   }

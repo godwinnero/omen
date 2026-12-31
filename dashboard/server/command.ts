@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export interface CommandResult {
   output: string;
@@ -22,12 +25,15 @@ export function runCommand(command: string, args: string[], input?: string): Pro
   });
 }
 
+const localOmen = fileURLToPath(new URL("../../omen", import.meta.url));
+const omenExecutable = () => process.env.OMEN_BIN || (existsSync(localOmen) ? localOmen : "omen");
+
 export const runOmen = (args: string[], input?: string) =>
-  runCommand(process.env.OMEN_BIN || "omen", args, input);
+  runCommand(omenExecutable(), args, input);
 
 export function runOmenConfirmed(args: string[], matches: (promptOutput: string) => boolean): Promise<CommandResult & { confirmationMatched: boolean }> {
   return new Promise((resolve) => {
-    const child = spawn(process.env.OMEN_BIN || "omen", args, {
+    const child = spawn(omenExecutable(), args, {
       shell: false,
       env: process.env,
       stdio: ["pipe", "pipe", "pipe"],

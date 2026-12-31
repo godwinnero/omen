@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Box, ChevronRight, GitCompare, History, LayoutGrid, List, Moon, RotateCcw, Search, Sun } from "lucide-react";
 import type { AppDetail, AppSummary, HistoryFile, HistoryVersion, PlanResult } from "../../shared/types.js";
 
 type PlanWithToken = PlanResult & { token?: string };
-type Tab = "overview" | "history";
+type Tab = "overview" | "history" | "config";
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -46,149 +47,277 @@ export function Dashboard() {
   const [versions, setVersions] = useState<HistoryVersion[]>([]);
   const [historyFile, setHistoryFile] = useState<HistoryFile | null>(null);
   const [tab, setTab] = useState<Tab>("overview");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [configText, setConfigText] = useState("");
+  const [savedConfigText, setSavedConfigText] = useState("");
+  const [savingConfig, setSavingConfig] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const selectionRequest = useRef(0);
+  const appsRefresh = useRef<Promise<void> | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [modal, setModal] = useState<"apply" | "rollback" | null>(null);
 
-  const refreshApps = useCallback(async () => {
-    try { setApps(await api<AppSummary[]>("/api/apps")); }
-    catch (e) { setError((e as Error).message); }
+  const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
+  const visibleApps = normalizedQuery ? apps.filter((item) =>
+    [item.name, item.context, item.source, item.status].some((value) => value.toLocaleLowerCase().includes(normalizedQuery)),
+  ) : apps;
+
+  const refreshApps = useCallback(() => {
+    if (appsRefresh.current) return appsRefresh.current;
+    const request = api<AppSummary[]>("/api/apps")
+      .then(setApps)
+      .catch((e) => { setError((e as Error).message); });
+    appsRefresh.current = request;
+    void request.finally(() => { if (appsRefresh.current === request) appsRefresh.current = null; });
+    return request;
   }, []);
 
   useEffect(() => { void refreshApps(); }, [refreshApps]);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     window.localStorage.setItem("omen-theme", theme);
+    const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (themeColor) themeColor.content = theme === "dark" ? "#0d1117" : "#ffffff";
   }, [theme]);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target;
+      const isTyping = target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+      if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey && !isTyping) {
+        event.preventDefault();
+        searchRef.current?.focus();
+      } else if (event.key === "Escape" && document.activeElement === searchRef.current) {
+        setSearchQuery("");
+        searchRef.current?.blur();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const loadSelected = useCallback(async (app: AppSummary) => {
+    if (configText !== savedConfigText &&
+        !window.confirm("Discard the unsaved config edits before switching apps?")) return;
+    const requestId = ++selectionRequest.current;
     setSelected(app);
     setTab("overview");
     setHistoryFile(null);
+    setDetail(null);
+    setPlan(null);
+    setVersions([]);
+    setConfigText("");
+    setSavedConfigText("");
+    setSavingConfig(false);
     setError("");
     try {
       const [nextDetail, nextVersions] = await Promise.all([
         api<AppDetail>(appUrl(app)),
         api<HistoryVersion[]>(`${appUrl(app)}/history`),
       ]);
+      if (requestId !== selectionRequest.current) return;
       setDetail(nextDetail);
       setPlan(nextDetail.plan as PlanWithToken);
       setVersions(nextVersions);
-    } catch (e) { setError((e as Error).message); }
+      try {
+        const config = await api<{ content: string }>(`${appUrl(app)}/config`);
+        if (requestId !== selectionRequest.current) return;
+        setConfigText(config.content);
+        setSavedConfigText(config.content);
+      } catch (e) {
+        if (requestId === selectionRequest.current) setError(`Could not load config: ${(e as Error).message}`);
+      }
+    } catch (e) { if (requestId === selectionRequest.current) setError((e as Error).message); }
+  }, [configText, savedConfigText]);
+
+  const showApplications = () => {
+    if (configText !== savedConfigText && !window.confirm("Discard the unsaved config edits and return to applications?")) return;
+    selectionRequest.current++;
+    setSelected(null);
+    setDetail(null);
+    setPlan(null);
+    setHistoryFile(null);
+    setConfigText("");
+    setSavedConfigText("");
+    setTab("overview");
+  };
+
+  const saveConfig = async () => {
+    if (!selected || configText === savedConfigText) return;
+    const app = selected;
+    const requestId = selectionRequest.current;
+    setSavingConfig(true); setError(""); setMessage("");
+    try {
+      const result = await api<{ content: string }>(`${appUrl(app)}/config`, {
+        method: "PUT", body: JSON.stringify({ content: configText, expectedContent: savedConfigText }),
+      });
+      if (requestId !== selectionRequest.current) return;
+      setConfigText(result.content);
+      setSavedConfigText(result.content);
+      setPlan(null);
+      setMessage("Config saved. Re-plan to review changes before applying.");
+    } catch (e) { if (requestId === selectionRequest.current) setError((e as Error).message); }
+    finally { if (requestId === selectionRequest.current) setSavingConfig(false); }
+  };
+
+  const refreshSelected = useCallback(async (app: AppSummary) => {
+    const requestId = selectionRequest.current;
+    try {
+      const [nextDetail, nextVersions] = await Promise.all([
+        api<AppDetail>(appUrl(app)),
+        api<HistoryVersion[]>(`${appUrl(app)}/history`),
+      ]);
+      if (requestId !== selectionRequest.current) return;
+      setDetail(nextDetail);
+      setPlan(nextDetail.plan as PlanWithToken);
+      setVersions(nextVersions);
+    } catch (e) { if (requestId === selectionRequest.current) setError((e as Error).message); }
   }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (busy || modal) return;
+      void (async () => {
+        await refreshApps();
+        if (selected) await refreshSelected(selected);
+      })();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [busy, modal, refreshApps, refreshSelected, selected]);
 
   const getPlan = async () => {
     if (!selected) return;
+    const app = selected;
+    const requestId = selectionRequest.current;
     setBusy(true); setError(""); setMessage("");
-    try { setPlan(await api<PlanWithToken>(`${appUrl(selected)}/plan`, { method: "POST", body: "{}" })); }
-    catch (e) { setError((e as Error).message); }
+    try {
+      const nextPlan = await api<PlanWithToken>(`${appUrl(app)}/plan`, { method: "POST", body: "{}" });
+      if (requestId === selectionRequest.current) setPlan(nextPlan);
+    }
+    catch (e) { if (requestId === selectionRequest.current) setError((e as Error).message); }
     finally { setBusy(false); }
   };
 
   const apply = async () => {
     if (!selected || !plan?.token) return;
-    if (!window.confirm(`Apply this plan to context “${selected.context}” for app “${selected.name}”?`)) return;
+    const app = selected;
+    const requestId = selectionRequest.current;
+    const token = plan.token;
+    if (!window.confirm(`Apply this plan to context “${app.context}” for app “${app.name}”?`)) return;
     setBusy(true); setError(""); setMessage("");
     try {
-      const result = await api<PlanWithToken>(`${appUrl(selected)}/apply`, {
-        method: "POST", body: JSON.stringify({ token: plan.token }),
+      const result = await api<PlanWithToken>(`${appUrl(app)}/apply`, {
+        method: "POST", body: JSON.stringify({ token }),
       });
-      setMessage(`Apply finished with exit code ${result.exitCode}.\n${result.output}`);
-      await loadSelected(selected); await refreshApps();
+      if (requestId === selectionRequest.current) {
+        setMessage(`Apply finished with exit code ${result.exitCode}.\n${result.output}`);
+        await loadSelected(app);
+      }
+      await refreshApps();
     } catch (e) {
       const error = e as Error & { body?: { changed?: boolean; plan?: PlanWithToken } };
-      if (error.body?.changed && error.body.plan) {
+      if (requestId === selectionRequest.current && error.body?.changed && error.body.plan) {
         setPlan(error.body.plan);
         setMessage("The plan changed. Review the updated diff, then confirm again.");
-      } else setError(error.message);
+      } else if (requestId === selectionRequest.current) setError(error.message);
     } finally { setBusy(false); }
   };
 
   const openHistory = async (version: number) => {
     if (!selected) return;
+    const app = selected;
+    const requestId = selectionRequest.current;
     setError(""); setTab("history");
-    try { setHistoryFile(await api<HistoryFile>(`${appUrl(selected)}/history/${version}`)); }
-    catch (e) { setError((e as Error).message); }
+    try {
+      const file = await api<HistoryFile>(`${appUrl(app)}/history/${version}`);
+      if (requestId === selectionRequest.current) setHistoryFile(file);
+    }
+    catch (e) { if (requestId === selectionRequest.current) setError((e as Error).message); }
   };
 
   const previewRollback = async (version: number) => {
     if (!selected) return;
+    const app = selected;
+    const requestId = selectionRequest.current;
     setBusy(true); setError(""); setMessage("");
     try {
-      const preview = await api<PlanWithToken>(`${appUrl(selected)}/rollback/${version}`, {
+      const preview = await api<PlanWithToken>(`${appUrl(app)}/rollback/${version}`, {
         method: "POST", body: JSON.stringify({ preview: true }),
       });
-      setPlan(preview); setModal("rollback");
-    } catch (e) { setError((e as Error).message); }
+      if (requestId === selectionRequest.current) { setPlan(preview); setModal("rollback"); }
+    } catch (e) { if (requestId === selectionRequest.current) setError((e as Error).message); }
     finally { setBusy(false); }
   };
 
   const rollback = async () => {
     if (!selected || !historyFile || !plan?.token) return;
-    if (!window.confirm(`Roll back app “${selected.name}” in context “${selected.context}” to version ${historyFile.version}?`)) return;
+    const app = selected;
+    const version = historyFile.version;
+    const token = plan.token;
+    const requestId = selectionRequest.current;
+    if (!window.confirm(`Roll back app “${app.name}” in context “${app.context}” to version ${version}?`)) return;
     setBusy(true); setError(""); setMessage("");
     try {
-      const result = await api<PlanWithToken>(`${appUrl(selected)}/rollback/${historyFile.version}`, {
-        method: "POST", body: JSON.stringify({ token: plan.token }),
+      const result = await api<PlanWithToken>(`${appUrl(app)}/rollback/${version}`, {
+        method: "POST", body: JSON.stringify({ token }),
       });
-      setMessage(`Rollback finished with exit code ${result.exitCode}.\n${result.output}`);
-      setModal(null); await loadSelected(selected); await refreshApps();
+      if (requestId === selectionRequest.current) {
+        setMessage(`Rollback finished with exit code ${result.exitCode}.\n${result.output}`);
+        setModal(null); await loadSelected(app);
+      }
+      await refreshApps();
     } catch (e) {
       const error = e as Error & { body?: { changed?: boolean; plan?: PlanWithToken } };
-      if (error.body?.changed && error.body.plan) {
+      if (requestId === selectionRequest.current && error.body?.changed && error.body.plan) {
         setPlan(error.body.plan);
         setMessage("The rollback plan changed. Review the updated diff, then confirm again.");
-      } else setError(error.message);
+      } else if (requestId === selectionRequest.current) setError(error.message);
     } finally { setBusy(false); }
   };
 
   return <div className="shell">
     <aside className="rail">
-      <button className={`nav-link ${selected ? "" : "active"}`} onClick={() => setSelected(null)}>
-        <span className="nav-symbol">⌂</span> Summary
-      </button>
-      <button className="nav-link" onClick={() => setSelected(null)}>
-        <span className="nav-symbol">☷</span> All applications <span className="nav-count">{apps.length}</span>
+      <button className={`nav-link ${selected ? "" : "active"}`} onClick={showApplications}>
+        <span className="nav-symbol"><List aria-hidden="true" /></span> All applications <span className="nav-count">{apps.length}</span>
       </button>
       <div className="rail-rule" />
       <div className="rail-label apps-label">APPLICATIONS</div>
       <div className="app-nav">
-        {apps.map((item) => <button className={`nav-app ${selected?.context === item.context && selected.name === item.name ? "selected" : ""}`} key={`${item.context}/${item.name}`} onClick={() => void loadSelected(item)}>
+        {visibleApps.map((item) => <button className={`nav-app ${selected?.context === item.context && selected.name === item.name ? "selected" : ""}`} key={`${item.context}/${item.name}`} onClick={() => void loadSelected(item)}>
           <AppMark name={item.name} />
           <span className="nav-app-text"><b>{item.name}</b><small>{item.context}</small></span>
           <span className={`tiny-dot tiny-${item.status}`} />
         </button>)}
-        {apps.length === 0 && <p className="empty-nav">No saved apps yet</p>}
+        {apps.length === 0 ? <p className="empty-nav">No saved apps yet</p> : visibleApps.length === 0 ? <p className="empty-nav">No matching apps</p> : null}
       </div>
-      <div className="rail-rule" />
-      <div className="rail-label">LOCAL WORKSPACE</div>
-      <div className="rail-bottom"><span className="local-dot" /> Running on this machine</div>
+      <div className="rail-workspace"><div className="rail-rule" /><div className="rail-label">LOCAL WORKSPACE</div><div className="rail-bottom"><span className="local-dot" /> Running on this machine</div></div>
     </aside>
 
     <main className="main">
       <header className="topbar">
-        <div className="top-left"><a className="header-brand" href="#home" onClick={(event) => { event.preventDefault(); setSelected(null); }}><img src={theme === "light" ? "/omen-wordmark.svg" : "/omen-wordmark-dark.svg"} alt="Omen" /></a><div className="crumb"><strong>Omen</strong><b>/</b><strong>{selected ? selected.name : "Applications"}</strong></div></div>
-        <div className="top-actions"><button className="search-box" onClick={() => document.querySelector<HTMLInputElement>("#app-search")?.focus()}><span aria-hidden="true">⌕</span><input id="app-search" aria-label="Search apps" placeholder="Find an app…" readOnly /><kbd>/</kbd></button><button className="icon-button" aria-label="Refresh" title="Refresh" onClick={() => { void refreshApps(); if (selected) void loadSelected(selected); }}>↻</button><button className="icon-button theme-button" aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`} title={`Switch to ${theme === "light" ? "dark" : "light"} mode`} onClick={() => setTheme(theme === "light" ? "dark" : "light")}>{theme === "light" ? "Dark" : "Light"}</button></div>
+        <div className="top-left"><a className="header-brand" href="#home" onClick={(event) => { event.preventDefault(); showApplications(); }}><img src={theme === "light" ? "/omen-wordmark.svg" : "/omen-wordmark-dark.svg"} alt="Omen" /></a><div className="crumb"><strong>Omen</strong><b>/</b><strong>{selected ? selected.name : "Applications"}</strong></div></div>
+        <div className="top-actions"><label className="search-box"><Search aria-hidden="true" /><input ref={searchRef} id="app-search" aria-label="Filter applications" placeholder="Filter applications…" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} /><kbd>/</kbd></label><button className="icon-button theme-button" aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`} title={`Switch to ${theme === "light" ? "dark" : "light"} mode`} onClick={() => setTheme(theme === "light" ? "dark" : "light")}>{theme === "light" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}</button></div>
       </header>
-      <nav className="repo-nav" aria-label="Dashboard navigation"><button className={!selected ? "active" : ""} onClick={() => setSelected(null)}><span>▦</span> Applications</button><button disabled={!selected} className={selected && tab === "overview" ? "active" : ""} onClick={() => setTab("overview")}><span>⌁</span> Plan</button><button disabled={!selected} className={selected && tab === "history" ? "active" : ""} onClick={() => setTab("history")}><span>◷</span> History</button></nav>
+      <nav className="repo-nav" aria-label="Dashboard navigation"><button className={!selected ? "active" : ""} onClick={showApplications}><LayoutGrid aria-hidden="true" /> Applications</button><button disabled={!selected} className={selected && tab === "overview" ? "active" : ""} onClick={() => setTab("overview")}><GitCompare aria-hidden="true" /> Plan</button><button disabled={!selected} className={selected && tab === "history" ? "active" : ""} onClick={() => setTab("history")}><History aria-hidden="true" /> History</button></nav>
 
       {!selected ? <section className="page">
         <div className="page-heading"><div><div className="eyebrow">LOCAL STATE</div><h1>Applications</h1></div><span className="section-meta">{apps.length} tracked</span></div>
         {error && <div className="alert error">{error}</div>}
-        {apps.length ? <div className="table-wrap"><table className="apps-table"><thead><tr><th>Application</th><th>Context</th><th>Status</th><th>Resources</th><th>Source</th></tr></thead><tbody>{apps.map((item) => <tr key={`${item.context}/${item.name}`} onClick={() => void loadSelected(item)} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void loadSelected(item); } }}><td><button className="app-name" onClick={() => void loadSelected(item)}><AppMark name={item.name} />{item.name}</button></td><td className="mono">{item.context}</td><td><Status status={item.status} /></td><td>{item.resourceCount}</td><td className="mono source-cell">{item.source}</td></tr>)}</tbody></table></div> : <div className="empty-state"><h3>No applications tracked</h3><p>Apply a config with Omen to create its local state folder. Apps appear here once Omen has saved a source.</p><code>omen --context kind-omen --name my-app apply ./app.nero</code></div>}
+        {apps.length ? <div className="table-wrap"><table className="apps-table"><thead><tr><th>Application</th><th>Context</th><th>Status</th><th>Resources</th><th>Source</th></tr></thead><tbody>{visibleApps.map((item) => <tr key={`${item.context}/${item.name}`} onClick={() => void loadSelected(item)} tabIndex={0} onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); void loadSelected(item); } }}><td><button className="app-name" onClick={(event) => { event.stopPropagation(); void loadSelected(item); }}><AppMark name={item.name} />{item.name}</button></td><td className="mono">{item.context}</td><td><Status status={item.status} /></td><td>{item.resourceCount}</td><td className="mono source-cell">{item.source}</td></tr>)}{visibleApps.length === 0 && <tr><td colSpan={5} className="empty-inline">No applications match “{searchQuery}”.</td></tr>}</tbody></table></div> : <div className="empty-state"><h3>No applications tracked</h3><p>Apply a config with Omen to create its local state folder. Apps appear here once Omen has saved a source.</p><code>omen --context kind-omen --name my-app apply ./app.nero</code></div>}
       </section> : <section className="page detail-page">
-        <div className="detail-title"><div><div className="eyebrow">APPLICATION / {selected.context.toUpperCase()}</div><h1>{selected.name}<span className="accent">.</span></h1><p className="subtitle source-path">{selected.source}</p></div><div className="title-buttons"><button className="button quiet" onClick={() => void loadSelected(selected)}>Refresh</button><button className="button primary" disabled={busy || !plan?.token || plan.status !== "changes"} onClick={() => void apply()}><span>↗</span> Apply changes</button></div></div>
+        <div className="detail-title"><div><div className="eyebrow">APPLICATION / {selected.context.toUpperCase()}</div><h1>{selected.name}<span className="accent">.</span></h1><p className="subtitle source-path">{selected.source}</p></div><div className="title-buttons"><button className="button primary" disabled={busy || !plan?.token || plan.status !== "changes" || configText !== savedConfigText} onClick={() => void apply()}>Apply changes</button></div></div>
         <div className="detail-stats"><div><span>CONTEXT</span><b><i className="local-dot" />{selected.context}</b></div><div><span>TRACKED RESOURCES</span><b>{detail?.resources.length ?? selected.resourceCount}</b></div><div><span>PLAN STATUS</span>{plan && <Status status={plan.status} />}</div></div>
-        <div className="tabs"><button className={tab === "overview" ? "tab active" : "tab"} onClick={() => setTab("overview")}>Plan overview</button><button className={tab === "history" ? "tab active" : "tab"} onClick={() => { setTab("history"); setHistoryFile(null); }}>History <span>{versions.length}</span></button></div>
+        <div className="tabs"><button className={tab === "overview" ? "tab active" : "tab"} onClick={() => setTab("overview")}>Plan overview</button><button className={tab === "config" ? "tab active" : "tab"} onClick={() => setTab("config")}>Config</button><button className={tab === "history" ? "tab active" : "tab"} onClick={() => { setTab("history"); setHistoryFile(null); }}>History <span>{versions.length}</span></button></div>
         {error && <div className="alert error">{error}</div>}
         {message && <pre className="alert result">{message}</pre>}
-        {tab === "overview" ? <div className="detail-columns"><div className="panel plan-panel"><div className="panel-head"><div><div className="eyebrow">LIVE STATE COMPARISON</div><h2>Proposed changes</h2></div><button className="button quiet small" disabled={busy} onClick={() => void getPlan()}>↻ Re-plan</button></div><p className="panel-copy">Omen compares your config to the live cluster and the resources it last tracked.</p><div className="diff-head"><span><i className="legend add-legend" />Added or updated</span><span><i className="legend remove-legend" />Removed</span>{plan && <code>EXIT {plan.exitCode}</code>}</div>{plan ? <Diff value={plan.output || (plan.status === "clean" ? "No changes found.\n" : "No diff output.\n")} /> : <div className="loading">Loading plan…</div>}</div>
-          <div className="panel resources-panel"><div className="panel-head"><div><div className="eyebrow">STATE INVENTORY</div><h2>Tracked resources</h2></div><span className="resource-count">{detail?.resources.length ?? 0}</span></div><p className="panel-copy">Resources saved in this app’s Omen state.</p><div className="resource-list">{detail?.resources.map((resource) => { const [kind, name, namespace] = resource.split(" "); return <div className="resource-row" key={resource}><span className="resource-icon">◇</span><div><b>{name}</b><small>{kind} · {namespace}</small></div><span className="resource-live">TRACKED</span></div>; })}{detail && !detail.resources.length && <p className="empty-inline">No resources are tracked yet.</p>}</div><div className="source-box"><span>CONFIG SOURCE</span><code>{selected.source}</code></div></div></div> : <div className="history-layout"><div className="panel history-list"><div className="panel-head"><div><div className="eyebrow">SAVED CONFIGURATIONS</div><h2>Deployment history</h2></div></div><p className="panel-copy">Versions are created when the applied YAML changes.</p>{versions.length ? versions.slice().reverse().map((item) => <button className={`history-row ${historyFile?.version === item.version ? "chosen" : ""}`} key={item.version} onClick={() => void openHistory(item.version)}><span className="version-badge">v{String(item.version).padStart(2, "0")}</span><span className="version-text"><b>Version {item.version}</b><small>{new Date(item.modifiedAt).toLocaleString()}</small></span><span className="arrow">↗</span></button>) : <p className="empty-inline">No history versions have been saved.</p>}</div><div className="panel yaml-panel"><div className="panel-head"><div><div className="eyebrow">VERSION CONTENT</div><h2>{historyFile ? `Version ${historyFile.version}` : "Select a version"}</h2></div>{historyFile && <button className="button primary small" disabled={busy} onClick={() => void previewRollback(historyFile.version)}>↶ Roll back</button>}</div><p className="panel-copy">{historyFile ? `Saved ${new Date(historyFile.modifiedAt).toLocaleString()}` : "Choose a saved version to inspect its rendered YAML."}</p>{historyFile ? <pre className="yaml-view">{historyFile.yaml || "(empty YAML)"}</pre> : <div className="yaml-placeholder">YAML preview</div>}</div></div>}
+        {tab === "config" ? <div className="panel config-panel"><div className="panel-head"><div><div className="eyebrow">SOURCE CONFIGURATION</div><h2>Edit {selected.name}</h2></div><div className="config-actions"><span className="config-state">{configText === savedConfigText ? "Saved" : "Unsaved edits"}</span><button className="button primary small" disabled={savingConfig || configText === savedConfigText} onClick={() => void saveConfig()}>{savingConfig ? "Saving…" : "Save config"}</button></div></div><p className="panel-copy">Edits are saved to <code className="mono">{selected.source}</code>. Re-plan to inspect the cluster changes before applying.</p><textarea className="config-editor" aria-label="Application configuration" disabled={savingConfig} spellCheck={false} value={configText} onChange={(event) => setConfigText(event.target.value)} /></div> : tab === "overview" ? <div className="detail-columns"><div className="panel plan-panel"><div className="panel-head"><div><div className="eyebrow">LIVE STATE COMPARISON</div><h2>Proposed changes</h2></div><button className="button quiet small" disabled={busy || configText !== savedConfigText} onClick={() => void getPlan()}>Re-plan</button></div><p className="panel-copy">Omen compares your config to the live cluster and the resources it last tracked.</p><div className="diff-head"><span><i className="legend add-legend" />Added or updated</span><span><i className="legend remove-legend" />Removed</span>{plan && <code>EXIT {plan.exitCode}</code>}</div>{plan ? <Diff value={plan.output || (plan.status === "clean" ? "No changes found.\n" : "No diff output.\n")} /> : <div className="loading">Loading plan…</div>}</div>
+          <div className="panel resources-panel"><div className="panel-head"><div><div className="eyebrow">STATE INVENTORY</div><h2>Tracked resources</h2></div><span className="resource-count">{detail?.resources.length ?? 0}</span></div><p className="panel-copy">Resources saved in this app’s Omen state.</p><div className="resource-list">{detail?.resources.map((resource) => { const [kind, name, namespace] = resource.split(" "); return <div className="resource-row" key={resource}><span className="resource-icon"><Box aria-hidden="true" /></span><div><b>{name}</b><small>{kind} · {namespace}</small></div><span className="resource-live">TRACKED</span></div>; })}{detail && !detail.resources.length && <p className="empty-inline">No resources are tracked yet.</p>}</div><div className="source-box"><span>CONFIG SOURCE</span><code>{selected.source}</code></div></div></div> : <div className="history-layout"><div className="panel history-list"><div className="panel-head"><div><div className="eyebrow">SAVED CONFIGURATIONS</div><h2>Deployment history</h2></div></div><p className="panel-copy">Versions are created when the applied YAML changes.</p>{versions.length ? versions.slice().reverse().map((item) => <button className={`history-row ${historyFile?.version === item.version ? "chosen" : ""}`} key={item.version} onClick={() => void openHistory(item.version)}><span className="version-badge">v{String(item.version).padStart(2, "0")}</span><span className="version-text"><b>Version {item.version}</b><small>{new Date(item.modifiedAt).toLocaleString()}</small></span><ChevronRight className="arrow" aria-hidden="true" /></button>) : <p className="empty-inline">No history versions have been saved.</p>}</div><div className="panel yaml-panel"><div className="panel-head"><div><div className="eyebrow">VERSION CONTENT</div><h2>{historyFile ? `Version ${historyFile.version}` : "Select a version"}</h2></div>{historyFile && <button className="button primary small" disabled={busy} onClick={() => void previewRollback(historyFile.version)}>Roll back</button>}</div><p className="panel-copy">{historyFile ? `Saved ${new Date(historyFile.modifiedAt).toLocaleString()}` : "Choose a saved version to inspect its rendered YAML."}</p>{historyFile ? <pre className="yaml-view">{historyFile.yaml || "(empty YAML)"}</pre> : <div className="yaml-placeholder">YAML preview</div>}</div></div>}
       </section>}
       <footer className="footer"><span>OMEN DASHBOARD <b>·</b> LOCAL SESSION</span><span>STATE ROOT <code>{"$OMEN_HOME || ~/.omen"}</code></span></footer>
     </main>
 
-    {modal === "rollback" && historyFile && <div className="modal-backdrop" role="presentation"><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-icon">↶</div><div className="eyebrow">ROLLBACK PREVIEW · {selected?.context.toUpperCase()}</div><h2 id="modal-title">Restore version {historyFile.version}?</h2><p>This will reconcile the live cluster in <b>{selected?.context}</b> with the selected saved YAML.</p><div className="modal-diff"><Diff value={plan?.output || "No diff output.\n"} /></div>{error && <div className="alert error">{error}</div>}{message && <p className="changed-note">{message}</p>}<div className="modal-actions"><button className="button quiet" disabled={busy} onClick={() => { setModal(null); setPlan(null); }}>Cancel</button><button className="button primary" disabled={busy || !plan?.token || plan.exitCode !== 1} onClick={() => void rollback()}>{busy ? "Working…" : `Confirm rollback to ${selected?.context}`}</button></div></section></div>}
+    {modal === "rollback" && historyFile && <div className="modal-backdrop" role="presentation"><section className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-icon"><RotateCcw aria-hidden="true" /></div><div className="eyebrow">ROLLBACK PREVIEW · {selected?.context.toUpperCase()}</div><h2 id="modal-title">Restore version {historyFile.version}?</h2><p>This will reconcile the live cluster in <b>{selected?.context}</b> with the selected saved YAML.</p><div className="modal-diff"><Diff value={plan?.output || (plan?.exitCode === 0 ? "No changes: this version already matches the tracked resources.\n" : "No diff output.\n")} /></div>{plan?.exitCode === 0 && <p className="changed-note">This version already matches the current resource state, so there is nothing to roll back.</p>}{error && <div className="alert error">{error}</div>}{message && <p className="changed-note">{message}</p>}<div className="modal-actions"><button className="button quiet" disabled={busy} onClick={() => { setModal(null); setPlan(null); }}>Cancel</button><button className="button primary" disabled={busy || !plan?.token || plan.exitCode !== 1} onClick={() => void rollback()}>{busy ? "Working…" : plan?.exitCode === 0 ? "Already up to date" : `Confirm rollback to ${selected?.context}`}</button></div></section></div>}
   </div>;
 }

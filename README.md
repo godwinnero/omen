@@ -84,7 +84,9 @@ History versions are snapshots of applied config. Rollback restores a saved Kube
 
 ## Dashboard
 
-The optional local dashboard shows Omen apps, their plan status and tracked resources. For each app, it provides the current plan diff, an apply action, and saved history with YAML inspection and rollback preview.
+The optional local dashboard shows Omen apps, their plan status and tracked resources. Search filters by app name, Kubernetes context, config source path, or plan status; press `/` to focus the field. The header toggle switches between light and dark themes. App and plan state refreshes in the background every 30 seconds.
+
+Open an app to inspect its proposed changes, edit its source `.nero` config, or browse saved history. Saving a config writes it to the recorded source file and invalidates the old plan. Run **Re-plan** to review a fresh diff before applying. Rollback previews show the cluster changes before the existing confirmation flow can proceed. Leaving the editor with unsaved text asks before discarding it.
 
 ### Start it
 
