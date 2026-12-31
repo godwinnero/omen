@@ -3,7 +3,7 @@ import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/pro
 import path from "node:path";
 import express, { type Request, type Response, type NextFunction } from "express";
 import { runCommand, runOmen, runOmenConfirmed } from "./command.js";
-import { appDirectory, listApps, listHistory, readApp, registerApp, stateRoot, statusForExitCode, validContext, validName } from "./state.js";
+import { appDirectory, detectSourceFormat, listApps, listHistory, readApp, registerApp, removeApp, stateRoot, statusForExitCode, validContext, validName } from "./state.js";
 import type { PlanResult } from "../shared/types.js";
 
 const app = express();
@@ -201,15 +201,19 @@ app.post("/api/apps", async (req, res) => {
   const name = typeof req.body?.name === "string" ? req.body.name : "";
   const environment = typeof req.body?.environment === "string" ? req.body.environment : "";
   const sourceInput = typeof req.body?.source === "string" ? req.body.source.trim() : "";
-  if (!validContext(context) || !validName(name) || !validName(environment) || !sourceInput) {
-    res.status(400).json({ error: "Choose a valid context, app name, environment, and .nero config path" });
+  if (!validContext(context) || !validName(name) || (environment && !validName(environment)) || !sourceInput) {
+    res.status(400).json({ error: "Choose a valid context, app name, and config source" });
     return;
   }
   try {
     const source = await realpath(path.resolve(sourceInput));
-    const info = await stat(source);
-    if (!info.isFile() || path.extname(source) !== ".nero") {
-      res.status(400).json({ error: "Config source must be a .nero file" });
+    const sourceFormat = await detectSourceFormat(source);
+    if (!sourceFormat) {
+      res.status(400).json({ error: "Use a .nero or YAML file, a Kustomize source directory, or a Helm chart directory" });
+      return;
+    }
+    if (sourceFormat === "nero" && !validName(environment)) {
+      res.status(400).json({ error: "Choose a target environment for this .nero config" });
       return;
     }
     const contexts = await runCommand("kubectl", ["config", "get-contexts", "-o", "name"]);
@@ -223,11 +227,31 @@ app.post("/api/apps", async (req, res) => {
       res.status(409).json({ error: `App “${name}” is already registered in context “${context}” with another config source` });
       return;
     }
-    const entry = await registerApp(root, context, name, source, environment);
-    const plan = await runPlan(context, name, source, environment);
+    const selectedEnvironment = sourceFormat === "nero" ? environment : "";
+    const entry = await registerApp(root, context, name, source, selectedEnvironment);
+    const plan = await runPlan(context, name, source, selectedEnvironment || undefined);
     res.status(201).json({ ...entry, status: plan.status, plan });
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+  }
+});
+
+app.delete("/api/apps/:context/:name", async (req, res) => {
+  const record = await appState(req.params.context, req.params.name, res);
+  if (!record) return;
+  const key = keyOf(req.params.context, req.params.name);
+  if (!acquire(key, res)) return;
+  try {
+    if (!await removeApp(record.root, req.params.context, req.params.name)) {
+      res.status(404).json({ error: "App state folder was not found" });
+      return;
+    }
+    plans.delete(key);
+    res.status(204).end();
+  } catch (error) {
+    res.status(500).json({ error: `Could not remove app state: ${String(error)}` });
+  } finally {
+    active.delete(key);
   }
 });
 
@@ -254,6 +278,10 @@ app.get("/api/apps/:context/:name", async (req, res) => {
 app.get("/api/apps/:context/:name/config", async (req, res) => {
   const record = await appState(req.params.context, req.params.name, res);
   if (!record) return;
+  if (record.state.sourceFormat !== "nero" && record.state.sourceFormat !== "yaml") {
+    res.status(400).json({ error: "Only .nero and raw YAML source files can be edited in the dashboard" });
+    return;
+  }
   try {
     const source = await realpath(record.state.source);
     const info = await stat(source);
@@ -270,6 +298,10 @@ app.get("/api/apps/:context/:name/config", async (req, res) => {
 app.put("/api/apps/:context/:name/config", async (req, res) => {
   const record = await appState(req.params.context, req.params.name, res);
   if (!record) return;
+  if (record.state.sourceFormat !== "nero" && record.state.sourceFormat !== "yaml") {
+    res.status(400).json({ error: "Only .nero and raw YAML source files can be edited in the dashboard" });
+    return;
+  }
   const key = keyOf(req.params.context, req.params.name);
   if (!acquire(key, res)) return;
   const { content, expectedContent } = req.body ?? {};

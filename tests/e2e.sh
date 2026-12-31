@@ -45,7 +45,7 @@ check "explicit namespace is the same resource" 0 "./omen plan $F"
 
 cp "$F" "$T/good.nero"; cp "$T/k8s_schemas.nero" "$T/good_schemas"
 sed -i 's/\["t1"\]/["t1", "t3"]/' "$F"
-sed -i 's/nero-demo-web:1\.0\.0/nero-demo-web:missing/' "$F" "$T/k8s_schemas.nero"
+sed -i 's/omen-example-web:1\.0\.0/omen-example-web:missing/' "$F" "$T/k8s_schemas.nero"
 check "failed rollout is reported"  2 "echo yes | ./omen apply $F"
 cp "$T/good.nero" "$F"; cp "$T/good_schemas" "$T/k8s_schemas.nero"
 check "apply cleans up after failure" 0 "echo yes | ./omen apply $F"

@@ -24,7 +24,8 @@ jobs:
           cluster_name: omen
       - name: Build and test
         run: |
-          docker build -t nero-demo-web:1.0.0 demo
-          kind load docker-image nero-demo-web:1.0.0 --name omen
+          docker build -t omen-example-web:1.0.0 tests/fixtures/web
+          kind load docker-image omen-example-web:1.0.0 --name omen
           make
+          bash tests/renderers.sh
           tests/e2e.sh

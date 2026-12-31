@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -115,6 +116,72 @@ Set lines(const fs::path& p) {
     return s;
 }
 
+std::string query(const fs::path& dir, const std::string& path);
+
+std::string configFormat(const fs::path& source) {
+    std::error_code ec;
+    auto status = fs::status(source, ec);
+    if (ec) return "";
+    auto base = source.filename().string();
+    if (fs::is_directory(status)) {
+        bool kustomize = fs::exists(source / "kustomization.yaml") ||
+            fs::exists(source / "kustomization.yml") || fs::exists(source / "kustomization") ||
+            fs::exists(source / "Kustomization");
+        bool helm = fs::exists(source / "Chart.yaml");
+        if (kustomize && helm) return "ambiguous";
+        if (helm) return "helm";
+        if (kustomize) return "kustomize";
+        return "";
+    }
+    if (!fs::is_regular_file(status)) return "";
+    if (base == "Chart.yaml") return "helm";
+    std::string lowerBase = base;
+    std::transform(lowerBase.begin(), lowerBase.end(), lowerBase.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (lowerBase == "kustomization.yaml" || lowerBase == "kustomization.yml" || lowerBase == "kustomization") return "kustomize";
+    auto ext = source.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (ext == ".nero") return "nero";
+    if (ext == ".yaml" || ext == ".yml") return "yaml";
+    return "";
+}
+
+std::string helmReleaseName(std::string name) {
+    for (char& c : name) {
+        unsigned char byte = static_cast<unsigned char>(c);
+        if (byte >= 'A' && byte <= 'Z') c = static_cast<char>(byte - 'A' + 'a');
+        else if (c == '.' || c == '_') c = '-';
+    }
+    if (name.size() > 53) name.resize(53);
+    while (!name.empty() && name.back() == '-') name.pop_back();
+    return name;
+}
+
+int renderConfig(const fs::path& source, const fs::path& output, const fs::path& dir,
+                 const std::string& name) {
+    std::string format = configFormat(source);
+    if (format == "nero") return run({"nero", "eval", "--yaml", source.string()}, output);
+    if (format == "yaml") {
+        fs::copy_file(source, output, fs::copy_options::overwrite_existing);
+        return 0;
+    }
+    if (format == "ambiguous") {
+        std::cerr << "source directory contains both Kustomize and Helm markers; pass a specific source path\n";
+        return 2;
+    }
+    if (format == "kustomize") {
+        fs::path directory = fs::is_directory(source) ? source : source.parent_path();
+        return run({"kubectl", "--context", context, "kustomize", directory.string()}, output);
+    }
+    if (format == "helm") {
+        fs::path chart = fs::is_directory(source) ? source : source.parent_path();
+        std::string ns = query(dir, "{..namespace}");
+        if (ns.empty()) ns = "default";
+        return run({"helm", "template", helmReleaseName(name), chart.string(), "--namespace", ns, "--include-crds"}, output);
+    }
+    std::cerr << "unsupported config source; use .nero, .yaml/.yml, a Kustomize directory, or a Helm chart directory\n";
+    return 2;
+}
+
 std::string join(const Set& s) {
     std::string out;
     for (auto& l : s) out += l + "\n";
@@ -127,7 +194,10 @@ std::string query(const fs::path& dir, const std::string& path) {
     std::string text = slurp(out);
     fs::remove(out);
     if (code != 0) throw std::runtime_error("cannot read context " + context);
-    return text;
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
 }
 
 // Each entry is "kind.group name namespace"
@@ -251,8 +321,8 @@ int deploy(bool planOnly, const fs::path& dir, const fs::path& next,
 }
 
 int usage() {
-    std::cerr << "usage: omen [--context C] [--name N] [--environment ENV] plan|apply|history <file.nero>\n"
-              << "       omen [--context C] [--name N] [--environment ENV] rollback <file.nero> <version>\n";
+    std::cerr << "usage: omen [--context C] [--name N] [--environment ENV] plan|apply|history <config-source>\n"
+              << "       omen [--context C] [--name N] [--environment ENV] rollback <config-source> <version>\n";
     return 2;
 }
 
@@ -333,8 +403,10 @@ int main(int argc, char** argv) try {
         if (!fs::exists(old)) { std::cerr << "no such version\n"; return 2; }
         fs::copy_file(old, next, fs::copy_options::overwrite_existing);
         code = deploy(false, dir, next, file + ".applied.yaml", "");
-    } else if (run({"nero", "eval", "--yaml", file}, next) == 0) {
-        code = deploy(cmd == "plan", dir, next, file + ".applied.yaml", source);
+    } else {
+        int rendered = renderConfig(source, next, dir, name);
+        if (rendered == 0) code = deploy(cmd == "plan", dir, next, file + ".applied.yaml", source);
+        else code = rendered;
     }
     fs::remove(next);
     return code;

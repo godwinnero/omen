@@ -1,6 +1,6 @@
-import { chmod, mkdir, realpath, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, realpath, readdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { AppSummary, HistoryVersion, PlanStatus } from "../shared/types.js";
+import type { AppSummary, ConfigFormat, HistoryVersion, PlanStatus } from "../shared/types.js";
 
 export const validName = (value: string): boolean =>
   value.length > 0 && value.length <= 63 &&
@@ -28,6 +28,31 @@ export const appDirectory = (root: string, context: string, name: string): strin
 export const statusForExitCode = (code: number | null): PlanStatus =>
   code === 0 ? "clean" : code === 1 ? "changes" : "error";
 
+const kustomizeFiles = new Set(["kustomization.yaml", "kustomization.yml", "kustomization"]);
+
+export async function detectSourceFormat(source: string): Promise<ConfigFormat | null> {
+  const info = await stat(source).catch(() => null);
+  if (!info) return null;
+  const filename = path.basename(source);
+  const base = filename.toLowerCase();
+  if (info.isFile()) {
+    if (filename === "Chart.yaml") return "helm";
+    if (kustomizeFiles.has(base)) return "kustomize";
+    const ext = path.extname(base);
+    if (ext === ".nero") return "nero";
+    if (ext === ".yaml" || ext === ".yml") return "yaml";
+    return null;
+  }
+  if (!info.isDirectory()) return null;
+  const children = new Set(await readdir(source).catch(() => []));
+  const hasKustomization = [...kustomizeFiles].some((name) => children.has(name)) || children.has("Kustomization");
+  const hasChart = children.has("Chart.yaml");
+  if (hasKustomization && hasChart) throw new Error("Source directory contains both Kustomize and Helm markers; pass a specific source path");
+  if (hasChart) return "helm";
+  if (hasKustomization) return "kustomize";
+  return null;
+}
+
 export const parseResources = (text: string): string[] =>
   [...new Set(text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))].sort();
 
@@ -49,7 +74,11 @@ export async function readApp(root: string, context: string, name: string): Prom
       readFile(path.join(dir, "tracked.list"), "utf8").catch(() => ""),
       readFile(path.join(dir, "environment"), "utf8").catch(() => ""),
     ]);
-    return { context, name, source: source.trim(), environment: environment.trim() || undefined, resourceCount: parseResources(tracked).length, status: "error" };
+    const sourcePath = source.trim();
+    const sourceFormat = await detectSourceFormat(sourcePath).catch(() => null);
+    return { context, name, source: sourcePath, sourceFormat: sourceFormat ?? undefined,
+      configEditable: sourceFormat === "nero" || sourceFormat === "yaml",
+      environment: environment.trim() || undefined, resourceCount: parseResources(tracked).length, status: "error" };
   } catch {
     return null;
   }
@@ -73,6 +102,24 @@ export async function registerApp(root: string, context: string, name: string, s
   const entry = await readApp(root, context, name);
   if (!entry) throw new Error("Could not register app state");
   return entry;
+}
+
+export async function removeApp(root: string, context: string, name: string): Promise<boolean> {
+  const dir = appDirectory(root, context, name);
+  if (!dir) return false;
+  try {
+    const [rootReal, dirReal, info] = await Promise.all([realpath(root), realpath(dir), stat(dir)]);
+    const expected = path.join(rootReal, contextKey(context), name);
+    if (!info.isDirectory() || dirReal !== expected) {
+      throw new Error("App state path is not a direct child of its Omen state context");
+    }
+    await rm(dirReal, { recursive: true, force: false });
+    await rmdir(path.dirname(dirReal)).catch(() => undefined);
+    return true;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export async function listApps(root: string): Promise<AppSummary[]> {

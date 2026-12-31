@@ -100,6 +100,7 @@ describe("dashboard interactions", () => {
     const user = userEvent.setup();
     render(<Dashboard />);
     await user.click(await screen.findByRole("button", { name: "Add app" }));
+    await user.type(screen.getByLabelText("Config path"), "/srv/apps/web.nero");
     const context = screen.getByRole("combobox", { name: "Kubernetes context" });
     context.focus();
     await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
@@ -108,6 +109,21 @@ describe("dashboard interactions", () => {
     environment.focus();
     await user.keyboard("{ArrowDown}{End}{Enter}");
     expect(environment.textContent).toContain("prod");
+  });
+
+  it("hides environment selection and does not pass an environment for YAML", async () => {
+    const user = userEvent.setup();
+    render(<Dashboard />);
+    await user.click(await screen.findByRole("button", { name: "Add app" }));
+    await user.type(screen.getByLabelText("Config path"), "/srv/apps/web.yaml");
+    expect(screen.queryByRole("combobox", { name: "Target environment" })).toBeNull();
+    await user.click(screen.getByRole("combobox", { name: "Kubernetes context" }));
+    await user.click(screen.getByRole("option", { name: "prod-cluster" }));
+    await user.click(screen.getByRole("button", { name: "Register and plan" }));
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/apps", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ source: "/srv/apps/web.yaml", name: "web", context: "prod-cluster", environment: "" }),
+    }));
   });
 
   it("asks before discarding edits when switching apps", async () => {

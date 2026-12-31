@@ -1,4 +1,4 @@
-# The Kubernetes schemas used by the demos. Use them with: import "k8s_schemas.nero"
+# Reusable Kubernetes schemas for the example config. Use them with: import "k8s_schemas.nero"
 
 type ObjectMeta {
     name: str

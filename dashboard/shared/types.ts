@@ -1,9 +1,12 @@
 export type PlanStatus = "clean" | "changes" | "error";
+export type ConfigFormat = "nero" | "yaml" | "kustomize" | "helm";
 
 export interface AppSummary {
   context: string;
   name: string;
   source: string;
+  sourceFormat?: ConfigFormat;
+  configEditable?: boolean;
   environment?: string;
   resourceCount: number;
   status: PlanStatus;
