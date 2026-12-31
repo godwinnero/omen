@@ -83,7 +83,7 @@ describe("dashboard interactions", () => {
     render(<Dashboard />);
     await user.click(await screen.findByRole("button", { name: "Add app" }));
     await user.type(screen.getByLabelText("Config path"), "/srv/apps/web.nero");
-    await user.click(screen.getByRole("combobox", { name: "Kubernetes context" }));
+    await user.click(screen.getByRole("combobox", { name: "Target Kubernetes cluster" }));
     await user.click(screen.getByRole("option", { name: "prod-cluster" }));
     await user.click(screen.getByRole("combobox", { name: "Target environment" }));
     await user.click(screen.getByRole("option", { name: "prod" }));
@@ -101,7 +101,7 @@ describe("dashboard interactions", () => {
     render(<Dashboard />);
     await user.click(await screen.findByRole("button", { name: "Add app" }));
     await user.type(screen.getByLabelText("Config path"), "/srv/apps/web.nero");
-    const context = screen.getByRole("combobox", { name: "Kubernetes context" });
+    const context = screen.getByRole("combobox", { name: "Target Kubernetes cluster" });
     context.focus();
     await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
     expect(context.textContent).toContain("prod-cluster");
@@ -117,7 +117,7 @@ describe("dashboard interactions", () => {
     await user.click(await screen.findByRole("button", { name: "Add app" }));
     await user.type(screen.getByLabelText("Config path"), "/srv/apps/web.yaml");
     expect(screen.queryByRole("combobox", { name: "Target environment" })).toBeNull();
-    await user.click(screen.getByRole("combobox", { name: "Kubernetes context" }));
+    await user.click(screen.getByRole("combobox", { name: "Target Kubernetes cluster" }));
     await user.click(screen.getByRole("option", { name: "prod-cluster" }));
     await user.click(screen.getByRole("button", { name: "Register and plan" }));
     expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/apps", expect.objectContaining({
