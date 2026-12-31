@@ -127,7 +127,7 @@ npm run build
 npm test
 ```
 
-The build type-checks the server and client before producing the Vite bundle. The dashboard tests cover state parsing, safe context/name validation, and mapping Omen plan exit codes to statuses.
+The build type-checks the server and client before producing the Vite bundle. Dashboard tests cover state parsing, safe context/name validation, plan status mapping, navigation and keyboard tab switching, config saves, and API failure messaging.
 
 ## Example config
 
