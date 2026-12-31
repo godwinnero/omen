@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import express, { type Request, type Response, type NextFunction } from "express";
 import { runCommand, runOmen, runOmenConfirmed } from "./command.js";
-import { appDirectory, listApps, listHistory, readApp, stateRoot, statusForExitCode } from "./state.js";
+import { appDirectory, listApps, listHistory, readApp, registerApp, stateRoot, statusForExitCode, validContext, validName } from "./state.js";
 import type { PlanResult } from "../shared/types.js";
 
 const app = express();
@@ -11,6 +11,10 @@ const port = Number(process.env.OMEN_DASHBOARD_PORT || 4179);
 const rootPromise = stateRoot();
 const active = new Set<string>();
 const plans = new Map<string, { token: string; normalized: string; action: "apply" | "rollback"; version?: number }>();
+const dashboardPassword = process.env.OMEN_DASHBOARD_PASSWORD;
+const sessions = new Map<string, number>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const sessionCookie = "omen_dashboard_session";
 
 app.disable("x-powered-by");
 app.use((req, res, next) => {
@@ -43,7 +47,67 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json({ limit: "16kb" }));
+app.use(express.json({ limit: "1mb" }));
+
+function cookieValue(header: string | undefined, key: string): string | undefined {
+  return header?.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${key}=`))?.slice(key.length + 1);
+}
+
+app.get("/api/session", (req, res) => {
+  if (!dashboardPassword) return res.json({ enabled: false, authenticated: true });
+  const token = cookieValue(req.get("cookie"), sessionCookie);
+  const expires = token ? sessions.get(token) : undefined;
+  if (!token || !expires || expires <= Date.now()) {
+    if (token) sessions.delete(token);
+    return res.json({ enabled: true, authenticated: false });
+  }
+  res.json({ enabled: true, authenticated: true });
+});
+
+app.post("/api/login", (req, res) => {
+  if (!dashboardPassword) return res.status(400).json({ error: "Dashboard authentication is not enabled" });
+  const now = Date.now();
+  const ip = req.socket.remoteAddress || "unknown";
+  const attempt = loginAttempts.get(ip);
+  if (attempt && attempt.resetAt > now && attempt.count >= 5) {
+    res.setHeader("Retry-After", String(Math.ceil((attempt.resetAt - now) / 1000)));
+    return res.status(429).json({ error: "Too many login attempts. Try again later." });
+  }
+  const supplied = typeof req.body?.password === "string" ? Buffer.from(req.body.password) : Buffer.alloc(0);
+  const expected = Buffer.from(dashboardPassword);
+  const valid = supplied.length === expected.length && timingSafeEqual(supplied, expected);
+  if (!valid) {
+    const current = attempt && attempt.resetAt > now ? attempt : { count: 0, resetAt: now + 15 * 60_000 };
+    current.count += 1;
+    loginAttempts.set(ip, current);
+    return res.status(401).json({ error: "Incorrect password" });
+  }
+  loginAttempts.delete(ip);
+  const token = randomUUID();
+  sessions.set(token, now + 12 * 60 * 60_000);
+  res.setHeader("Set-Cookie", `${sessionCookie}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`);
+  res.json({ authenticated: true });
+});
+
+app.post("/api/logout", (req, res) => {
+  const token = cookieValue(req.get("cookie"), sessionCookie);
+  if (token) sessions.delete(token);
+  res.setHeader("Set-Cookie", `${sessionCookie}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  res.json({ authenticated: false });
+});
+
+app.use((req, res, next) => {
+  if (!dashboardPassword || req.path === "/api/session" || req.path === "/api/login" || req.path === "/api/logout") return next();
+  const token = cookieValue(req.get("cookie"), sessionCookie);
+  const expires = token ? sessions.get(token) : undefined;
+  if (!token || !expires || expires <= Date.now()) {
+    if (token) sessions.delete(token);
+    res.status(401).json({ error: "Sign in to the Omen dashboard" });
+    return;
+  }
+  sessions.set(token, Date.now() + 12 * 60 * 60_000);
+  next();
+});
 
 const keyOf = (context: string, name: string) => `${context}\0${name}`;
 const normalizedPlan = (output: string) => output
@@ -71,14 +135,15 @@ async function appState(context: string, name: string, res: Response) {
   return { root, state, dir: appDirectory(root, context, name)! };
 }
 
-function commandArgs(context: string, name: string, verb: string, source: string, version?: number) {
+function commandArgs(context: string, name: string, verb: string, source: string, version?: number, environment?: string) {
   const args = ["--context", context, "--name", name, verb, source];
   if (version !== undefined) args.push(String(version));
+  if (environment) args.unshift("--environment", environment);
   return args;
 }
 
-async function runPlan(context: string, name: string, source: string): Promise<PlanResult> {
-  const result = await runOmen(commandArgs(context, name, "plan", source));
+async function runPlan(context: string, name: string, source: string, environment?: string): Promise<PlanResult> {
+  const result = await runOmen(commandArgs(context, name, "plan", source, undefined, environment));
   return { ...result, status: statusForExitCode(result.exitCode) };
 }
 
@@ -109,6 +174,15 @@ async function rollbackPlan(dir: string, context: string, version: number): Prom
 const beforePrompt = (output: string) => output.split("apply these changes? (yes/no)", 1)[0]
   .replace(/^cluster: .*\r?\n/gm, "").trimEnd();
 
+app.get("/api/contexts", async (_req, res) => {
+  const result = await runCommand("kubectl", ["config", "get-contexts", "-o", "name"]);
+  if (result.exitCode !== 0) {
+    res.status(500).json({ error: result.output || "Could not list Kubernetes contexts" });
+    return;
+  }
+  res.json(result.output.split(/\r?\n/).filter((item) => validContext(item)));
+});
+
 app.get("/api/apps", async (_req, res) => {
   const root = await rootPromise;
   const entries = await listApps(root);
@@ -116,10 +190,45 @@ app.get("/api/apps", async (_req, res) => {
     const key = keyOf(entry.context, entry.name);
     if (active.has(key)) return entry;
     active.add(key);
-    try { return { ...entry, status: (await runPlan(entry.context, entry.name, entry.source)).status }; }
+    try { return { ...entry, status: (await runPlan(entry.context, entry.name, entry.source, entry.environment)).status }; }
     finally { active.delete(key); }
   }));
   res.json(apps);
+});
+
+app.post("/api/apps", async (req, res) => {
+  const context = typeof req.body?.context === "string" ? req.body.context : "";
+  const name = typeof req.body?.name === "string" ? req.body.name : "";
+  const environment = typeof req.body?.environment === "string" ? req.body.environment : "";
+  const sourceInput = typeof req.body?.source === "string" ? req.body.source.trim() : "";
+  if (!validContext(context) || !validName(name) || !validName(environment) || !sourceInput) {
+    res.status(400).json({ error: "Choose a valid context, app name, environment, and .nero config path" });
+    return;
+  }
+  try {
+    const source = await realpath(path.resolve(sourceInput));
+    const info = await stat(source);
+    if (!info.isFile() || path.extname(source) !== ".nero") {
+      res.status(400).json({ error: "Config source must be a .nero file" });
+      return;
+    }
+    const contexts = await runCommand("kubectl", ["config", "get-contexts", "-o", "name"]);
+    if (contexts.exitCode !== 0 || !contexts.output.split(/\r?\n/).map((item) => item.trim()).includes(context)) {
+      res.status(400).json({ error: `Kubernetes context “${context}” was not found in kubeconfig` });
+      return;
+    }
+    const root = await rootPromise;
+    const existing = await readApp(root, context, name);
+    if (existing?.source && existing.source !== source) {
+      res.status(409).json({ error: `App “${name}” is already registered in context “${context}” with another config source` });
+      return;
+    }
+    const entry = await registerApp(root, context, name, source, environment);
+    const plan = await runPlan(context, name, source, environment);
+    res.status(201).json({ ...entry, status: plan.status, plan });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+  }
 });
 
 app.get("/api/apps/:context/:name", async (req, res) => {
@@ -130,7 +239,7 @@ app.get("/api/apps/:context/:name", async (req, res) => {
   try {
     const [tracked, plan] = await Promise.all([
       readFile(path.join(record.dir, "tracked.list"), "utf8").catch(() => ""),
-      runPlan(req.params.context, req.params.name, record.state.source),
+      runPlan(req.params.context, req.params.name, record.state.source, record.state.environment),
     ]);
     const token = randomUUID();
     plans.set(key, { token, normalized: normalizedPlan(plan.output), action: "apply" });
@@ -204,7 +313,7 @@ app.post("/api/apps/:context/:name/plan", async (req, res) => {
   const key = keyOf(req.params.context, req.params.name);
   if (!acquire(key, res)) return;
   try {
-    const result = await runPlan(req.params.context, req.params.name, record.state.source);
+    const result = await runPlan(req.params.context, req.params.name, record.state.source, record.state.environment);
     const token = randomUUID();
     plans.set(key, { token, normalized: normalizedPlan(result.output), action: "apply" });
     res.json({ ...result, token });
@@ -224,7 +333,7 @@ app.post("/api/apps/:context/:name/apply", async (req, res) => {
       res.status(409).json({ error: "Plan this app again before applying" });
       return;
     }
-    const fresh = await runPlan(req.params.context, req.params.name, record.state.source);
+    const fresh = await runPlan(req.params.context, req.params.name, record.state.source, record.state.environment);
     if (normalizedPlan(fresh.output) !== shown.normalized || fresh.exitCode !== 1) {
       const token = randomUUID();
       plans.set(key, { token, normalized: normalizedPlan(fresh.output), action: "apply" });
@@ -232,10 +341,14 @@ app.post("/api/apps/:context/:name/apply", async (req, res) => {
       return;
     }
     plans.delete(key);
-    const result = await runOmenConfirmed(commandArgs(req.params.context, req.params.name, "apply", record.state.source),
+    const result = await runOmenConfirmed(commandArgs(req.params.context, req.params.name, "apply", record.state.source, undefined, record.state.environment),
       (actual) => normalizedPlan(beforePrompt(actual)) === normalizedPlan(fresh.output));
     if (!result.confirmationMatched) {
       const output = beforePrompt(result.output);
+      if (result.exitCode === 2) {
+        res.status(500).json({ error: output || "Omen failed before reaching its confirmation prompt.", output, exitCode: 2, status: "error" });
+        return;
+      }
       const exitCode = result.exitCode === 0 && !result.output.includes("cancelled") ? 0 : 1;
       const token = randomUUID();
       plans.set(key, { token, normalized: normalizedPlan(output), action: "apply" });
@@ -309,10 +422,14 @@ app.post("/api/apps/:context/:name/rollback/:n", async (req, res) => {
       return;
     }
     plans.delete(key);
-    const result = await runOmenConfirmed(commandArgs(req.params.context, req.params.name, "rollback", record.state.source, version),
+    const result = await runOmenConfirmed(commandArgs(req.params.context, req.params.name, "rollback", record.state.source, version, record.state.environment),
       (actual) => normalizedPlan(beforePrompt(actual)) === shown.normalized);
     if (!result.confirmationMatched) {
       const output = beforePrompt(result.output);
+      if (result.exitCode === 2) {
+        res.status(500).json({ error: output || "Omen failed before reaching its confirmation prompt.", output, exitCode: 2, status: "error" });
+        return;
+      }
       const token = randomUUID();
       plans.set(key, { token, normalized: normalizedPlan(output), action: "rollback", version });
       res.status(409).json({ changed: true, plan: { output, exitCode: 1, status: "changes", token } });

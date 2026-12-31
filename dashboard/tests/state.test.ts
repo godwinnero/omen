@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseResources, statusForExitCode, validName } from "../server/state.js";
+import { appDirectory, parseResources, statusForExitCode, validContext, validName } from "../server/state.js";
 
 describe("state parsing", () => {
   it("deduplicates and sorts tracked resource lines", () => {
@@ -21,5 +21,12 @@ describe("state parsing", () => {
     expect(validName(".")).toBe(false);
     expect(validName("a/b")).toBe(false);
     expect(validName("")).toBe(false);
+  });
+
+  it("maps ARN-style kube contexts to safe state directories", () => {
+    const context = "arn:aws:eks:eu-west-1:123456789012:cluster/prod";
+    expect(validContext(context)).toBe(true);
+    expect(appDirectory("/state", context, "web-prod")).toBe(`/state/~${Buffer.from(context).toString("hex")}/web-prod`);
+    expect(validContext("bad\ncontext")).toBe(false);
   });
 });

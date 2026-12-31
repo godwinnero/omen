@@ -19,10 +19,15 @@ check() { # name, expected exit code, command
 }
 replicas="$K get deploy web-t1 -o jsonpath={.spec.replicas}"
 
+check "reject path traversal context" 2 "./omen --context ../escape plan $F"
+check "reject path traversal app name" 2 "./omen --name ../escape plan $F"
 check "plan shows new resources"  1 "./omen plan $F"
 check "saying no cancels"         1 "echo no | ./omen apply $F"
 check "nothing was created"       1 "$K get deploy web-t1"
 check "apply deploys"             0 "echo yes | ./omen apply $F"
+check "state root is private"      0 "test \$(stat -c %a $OMEN_HOME) = 700"
+check "app state is private"       0 "test \$(stat -c %a $OMEN_HOME/kind-omen/k8s) = 700"
+check "saved YAML is private"      0 "test \$(stat -c %a $OMEN_HOME/kind-omen/k8s/current.yaml) = 600"
 check "plan is clean after apply" 0 "./omen plan $F"
 $K scale deploy/web-t1 --replicas=2 >/dev/null
 check "plan detects drift"        1 "./omen plan $F"

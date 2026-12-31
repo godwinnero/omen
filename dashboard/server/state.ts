@@ -1,4 +1,4 @@
-import { realpath, readdir, readFile, stat } from "node:fs/promises";
+import { chmod, mkdir, realpath, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AppSummary, HistoryVersion, PlanStatus } from "../shared/types.js";
 
@@ -6,9 +6,23 @@ export const validName = (value: string): boolean =>
   value.length > 0 && value.length <= 63 &&
   /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && value !== "." && value !== "..";
 
+export const validContext = (value: string): boolean =>
+  value.length > 0 && Buffer.byteLength(value, "utf8") <= 1024 && !/[\u0000-\u001f\u007f]/.test(value);
+
+const contextKey = (context: string): string => validName(context)
+  ? context
+  : `~${Buffer.from(context, "utf8").toString("hex")}`;
+
+const contextFromKey = (key: string): string | null => {
+  if (validName(key)) return key;
+  if (!/^~(?:[0-9a-f]{2})+$/.test(key)) return null;
+  const context = Buffer.from(key.slice(1), "hex").toString("utf8");
+  return validContext(context) && contextKey(context) === key ? context : null;
+};
+
 export const appDirectory = (root: string, context: string, name: string): string | null => {
-  if (!validName(context) || !validName(name)) return null;
-  return path.join(root, context, name);
+  if (!validContext(context) || !validName(name)) return null;
+  return path.join(root, contextKey(context), name);
 };
 
 export const statusForExitCode = (code: number | null): PlanStatus =>
@@ -30,24 +44,47 @@ export async function readApp(root: string, context: string, name: string): Prom
     const [rootReal, dirReal, info] = await Promise.all([realpath(root), realpath(dir), stat(dir)]);
     const relative = path.relative(rootReal, dirReal);
     if (!info.isDirectory() || relative.startsWith("..") || path.isAbsolute(relative)) return null;
-    const [source, tracked] = await Promise.all([
+    const [source, tracked, environment] = await Promise.all([
       readFile(path.join(dir, "source"), "utf8").catch(() => ""),
       readFile(path.join(dir, "tracked.list"), "utf8").catch(() => ""),
+      readFile(path.join(dir, "environment"), "utf8").catch(() => ""),
     ]);
-    return { context, name, source: source.trim(), resourceCount: parseResources(tracked).length, status: "error" };
+    return { context, name, source: source.trim(), environment: environment.trim() || undefined, resourceCount: parseResources(tracked).length, status: "error" };
   } catch {
     return null;
   }
 }
 
+export async function registerApp(root: string, context: string, name: string, source: string, environment: string): Promise<AppSummary> {
+  const dir = appDirectory(root, context, name);
+  if (!dir) throw new Error("Invalid context or app name");
+  await mkdir(path.dirname(dir), { recursive: true, mode: 0o700 });
+  await chmod(path.dirname(dir), 0o700);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700);
+  const canonicalDir = await realpath(dir);
+  const canonicalRoot = await realpath(root);
+  const relative = path.relative(canonicalRoot, canonicalDir);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("App state path is outside the state root");
+  await writeFile(path.join(dir, "source"), `${source}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(path.join(dir, "source"), 0o600);
+  await writeFile(path.join(dir, "environment"), `${environment}\n`, { encoding: "utf8", mode: 0o600 });
+  await chmod(path.join(dir, "environment"), 0o600);
+  const entry = await readApp(root, context, name);
+  if (!entry) throw new Error("Could not register app state");
+  return entry;
+}
+
 export async function listApps(root: string): Promise<AppSummary[]> {
   const result: AppSummary[] = [];
   for (const context of await readdir(root, { withFileTypes: true }).catch(() => [])) {
-    if (!context.isDirectory() || !validName(context.name)) continue;
+    if (!context.isDirectory()) continue;
+    const contextName = contextFromKey(context.name);
+    if (!contextName) continue;
     const contextPath = path.join(root, context.name);
     for (const name of await readdir(contextPath, { withFileTypes: true }).catch(() => [])) {
       if (!name.isDirectory() || !validName(name.name)) continue;
-      const app = await readApp(root, context.name, name.name);
+      const app = await readApp(root, contextName, name.name);
       if (app?.source) result.push(app);
     }
   }
@@ -69,8 +106,12 @@ export async function listHistory(dir: string): Promise<HistoryVersion[]> {
     if (!entry.isFile() || !/^\d+\.yaml$/.test(entry.name)) continue;
     const version = Number(entry.name.slice(0, -5));
     if (!Number.isSafeInteger(version)) continue;
-    const info = await stat(path.join(historyDir, entry.name));
-    versions.push({ version, modifiedAt: info.mtime.toISOString() });
+    try {
+      const info = await stat(path.join(historyDir, entry.name));
+      versions.push({ version, modifiedAt: info.mtime.toISOString() });
+    } catch {
+      // Ignore entries removed between readdir and stat.
+    }
   }
   return versions.sort((a, b) => a.version - b.version);
 }

@@ -4,6 +4,7 @@ export interface AppSummary {
   context: string;
   name: string;
   source: string;
+  environment?: string;
   resourceCount: number;
   status: PlanStatus;
 }

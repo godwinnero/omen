@@ -9,6 +9,12 @@ jobs:
         with:
           repository: godwinnero/nero-lang
           path: nero-lang
+      - name: Build and test dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+          npm test
       - name: Build nero
         run: |
           g++ -std=c++20 -O2 -o "$RUNNER_TEMP/nero" nero-lang/src/main.cpp

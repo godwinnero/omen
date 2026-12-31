@@ -32,7 +32,7 @@ Create a local cluster and deploy the example app:
 
 ```sh
 kind create cluster --name omen
-docker build -t nero-demo-web:1.0.0 examples/k8s_app
+docker build -t nero-demo-web:1.0.0 demo
 kind load docker-image nero-demo-web:1.0.0 --name omen
 ./omen plan examples/k8s.nero
 ./omen apply examples/k8s.nero
@@ -43,8 +43,8 @@ The example config emits a Deployment and Service for `dev`, `staging`, and `pro
 ## CLI commands
 
 ```text
-omen [--context CONTEXT] [--name NAME] plan|apply|history FILE.nero
-omen [--context CONTEXT] [--name NAME] rollback FILE.nero VERSION
+omen [--context CONTEXT] [--name NAME] [--environment ENV] plan|apply|history FILE.nero
+omen [--context CONTEXT] [--name NAME] [--environment ENV] rollback FILE.nero VERSION
 ```
 
 For example, preview the example config, deploy it to the default context, then inspect saved versions:
@@ -56,10 +56,10 @@ For example, preview the example config, deploy it to the default context, then 
 ./omen rollback examples/k8s.nero 1
 ```
 
-The default context is `kind-omen`. By default, Omen uses the source file name as the app name. `--context` selects the Kubernetes context and `--name` overrides the state name:
+The default context is `kind-omen`. By default, Omen uses the source file name as the app name. `--context` selects the Kubernetes context, `--name` overrides the state name, and `--environment` sets `K8S_TARGET_ENV` while evaluating the config:
 
 ```sh
-./omen --context kind-omen --name web-prod plan examples/k8s.nero
+./omen --context kind-omen --name web-prod --environment prod plan examples/k8s.nero
 ```
 
 `plan` uses exit code `0` for no changes, `1` when it finds changes, and `2` for an error. `apply` and `rollback` ask for an explicit `yes` before changing the cluster.
@@ -75,10 +75,12 @@ For example, if a Deployment was scaled to two replicas directly in the cluster 
 Omen saves local state under:
 
 ```text
-${OMEN_HOME:-~/.omen}/<context>/<name>/
+${OMEN_HOME:-~/.omen}/<context-key>/<name>/
 ```
 
-Each app directory contains the source config path, the current applied YAML, a list of tracked resources, and saved YAML versions under `history/`. The file name is the default app name; `--name` selects a different one.
+Each app directory contains the source config path, the current applied YAML, a list of tracked resources, and saved YAML versions under `history/`. Ordinary context names are used directly for `<context-key>`; contexts containing ARN punctuation or other unsafe path characters are stored under a reversible hex key. The file name is the default app name; `--name` selects a different one.
+
+New state roots and Omen context/app directories are owner-only; when `OMEN_HOME` already exists, Omen preserves that root directory’s permissions. Saved YAML and state files are owner-readable and owner-writable so other local accounts cannot read configuration or secret values stored in snapshots.
 
 History versions are snapshots of applied config. Rollback restores a saved Kubernetes configuration; it does not restore persistent data or previous container image contents. Review the rollback preview before confirming it.
 
@@ -86,7 +88,7 @@ History versions are snapshots of applied config. Rollback restores a saved Kube
 
 The optional local dashboard shows Omen apps, their plan status and tracked resources. Search filters by app name, Kubernetes context, config source path, or plan status; press `/` to focus the field. The header toggle switches between light and dark themes. App and plan state refreshes in the background every 30 seconds.
 
-Open an app to inspect its proposed changes, edit its source `.nero` config, or browse saved history. Saving a config writes it to the recorded source file and invalidates the old plan. Run **Re-plan** to review a fresh diff before applying. Rollback previews show the cluster changes before the existing confirmation flow can proceed. Leaving the editor with unsaved text asks before discarding it.
+Use **Add app** to register a `.nero` file against a kubeconfig context and target environment. Registration only saves the source/context/environment and runs a plan; it does not apply resources. The selected environment is passed to n+ as `K8S_TARGET_ENV`, so configs can emit only the environment selected for that app. The kubeconfig context selects the cluster independently. Open an app to inspect its proposed changes, edit its source `.nero` config, or browse saved history. Saving a config writes it to the recorded source file and invalidates the old plan. Run **Re-plan** to review a fresh diff before applying. Rollback previews show the cluster changes before the existing confirmation flow can proceed. Leaving the editor with unsaved text asks before discarding it.
 
 ### Start it
 
@@ -100,6 +102,8 @@ npm run dev
 
 Open [http://127.0.0.1:5173](http://127.0.0.1:5173). The development command starts the API and Vite UI together. The API defaults to port `4179`; Vite proxies `/api` requests to it.
 
+For a shared machine, set `OMEN_DASHBOARD_PASSWORD` to a strong, unique password before starting the dashboard. The dashboard will require sign-in; sessions use an HttpOnly, same-site cookie and expire after 12 hours of inactivity. Five failed attempts from one client are rate limited for 15 minutes. Keep the dashboard bound to loopback; this password gate protects other local users and processes that can reach the dashboard.
+
 ### Dashboard settings
 
 | Variable | Default | Purpose |
@@ -107,6 +111,7 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). The development command sta
 | `OMEN_HOME` | `~/.omen` | State directory scanned for apps |
 | `OMEN_BIN` | `omen` | Omen executable used for plans and actions |
 | `OMEN_DASHBOARD_PORT` | `4179` | Local API port; Vite uses the same value for its proxy |
+| `OMEN_DASHBOARD_PASSWORD` | unset | Enables password sign-in when set |
 
 For a non-default executable, set `OMEN_BIN` before starting the dev command. For example:
 
@@ -114,7 +119,7 @@ For a non-default executable, set `OMEN_BIN` before starting the dev command. Fo
 OMEN_BIN="$PWD/../omen" npm run dev
 ```
 
-The API and Vite bind to loopback. The API rejects requests with non-loopback Host or Origin values. It reads the existing Omen state directories; deploy or apply an app with the CLI first if it is not listed. The app status shown in the dashboard comes from running `omen plan` for that app.
+The API and Vite bind to loopback. The API rejects requests with non-loopback Host or Origin values. It reads Omen state directories and supports adding a config without applying it. The app status shown in the dashboard comes from running `omen plan` for its selected Kubernetes context and environment.
 
 Before an apply or rollback, the dashboard shows a plan and asks you to confirm the named context. The API runs the plan again immediately before it answers Omen’s confirmation prompt. If the result changed, it stops and returns the updated diff for review instead of sending `yes`. Only one action can run for the same app at a time.
 
@@ -152,7 +157,7 @@ See [`examples/k8s.nero`](examples/k8s.nero) for the complete typed resource def
 - Rollback restores configuration, not data or overwritten image tags.
 - Omen’s action lock is local to one machine; it does not coordinate separate Omen processes on other machines.
 - If a config file is renamed, pass the previous state name with `--name` to keep using that app’s history.
-- The dashboard is a local development interface and binds only to loopback.
+- The dashboard binds only to loopback. Without `OMEN_DASHBOARD_PASSWORD`, it has no user authentication and should be used only on a trusted single-user machine. Set the password for a shared machine.
 
 ## End-to-end CLI check
 

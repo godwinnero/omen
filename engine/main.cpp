@@ -19,6 +19,36 @@ using Args = std::vector<std::string>;
 using Set = std::set<std::string>;
 
 std::string context = "kind-omen";
+std::string environment;
+
+bool validStateSegment(const std::string& value) {
+    if (value.empty() || value.size() > 63 || value == "." || value == "..") return false;
+    auto alphanumeric = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    if (!alphanumeric(static_cast<unsigned char>(value.front()))) return false;
+    return std::all_of(value.begin(), value.end(), [&](unsigned char c) {
+        return alphanumeric(c) || c == '.' || c == '_' || c == '-';
+    });
+}
+
+bool validContextName(const std::string& value) {
+    if (value.empty() || value.size() > 1024) return false;
+    for (unsigned char c : value) if (c < 0x20 || c == 0x7f) return false;
+    return true;
+}
+
+std::string contextStateSegment(const std::string& value) {
+    if (validStateSegment(value)) return value;
+    static const char digits[] = "0123456789abcdef";
+    std::string encoded = "~";
+    encoded.reserve(1 + value.size() * 2);
+    for (unsigned char c : value) {
+        encoded.push_back(digits[c >> 4]);
+        encoded.push_back(digits[c & 0x0f]);
+    }
+    return encoded;
+}
 
 int run(const Args& args, const std::string& out = "") {
     std::cout << std::flush;
@@ -57,7 +87,24 @@ void save(const fs::path& p, const std::string& text) {
     out << text;
     out.close();
     if (!out) throw std::runtime_error("could not write " + p.string());
+    if (chmod(part.c_str(), S_IRUSR | S_IWUSR) != 0) {
+        fs::remove(part);
+        throw std::runtime_error("could not secure state file " + p.string());
+    }
     fs::rename(part, p);
+}
+
+void privateDirectory(const fs::path& p, bool secureExisting = true) {
+    bool existed = fs::exists(p);
+    fs::create_directories(p);
+    if (existed && !secureExisting) return;
+    if (fs::is_symlink(fs::symlink_status(p)))
+        throw std::runtime_error("state directory cannot be a symlink: " + p.string());
+    fs::path resolved = fs::weakly_canonical(p);
+    if (resolved == resolved.root_path())
+        throw std::runtime_error("state directory cannot be the filesystem root");
+    if (chmod(resolved.c_str(), S_IRWXU) != 0)
+        throw std::runtime_error("could not secure state directory " + p.string());
 }
 
 Set lines(const fs::path& p) {
@@ -176,6 +223,7 @@ int deploy(bool planOnly, const fs::path& dir, const fs::path& next,
     all.insert(now.begin(), now.end());
     save(dir / "tracked.list", join(all));
     if (!source.empty()) save(dir / "source", source);
+    if (!environment.empty()) save(dir / "environment", environment);
 
     if (diff == 1 && run(kube({"apply", "-f", next.string()})) != 0) return 2;
 
@@ -195,7 +243,7 @@ int deploy(bool planOnly, const fs::path& dir, const fs::path& next,
     save(dir / "tracked.list", join(now));
     auto v = versions(dir);
     if (v.empty() || slurp(version(dir, v.back())) != text) {
-        fs::create_directories(dir / "history");
+        privateDirectory(dir / "history");
         save(version(dir, v.empty() ? 1 : v.back() + 1), text);
     }
     std::cout << "done, state saved\n";
@@ -203,8 +251,8 @@ int deploy(bool planOnly, const fs::path& dir, const fs::path& next,
 }
 
 int usage() {
-    std::cerr << "usage: omen [--context C] [--name N] plan|apply|history <file.nero>\n"
-              << "       omen [--context C] [--name N] rollback <file.nero> <version>\n";
+    std::cerr << "usage: omen [--context C] [--name N] [--environment ENV] plan|apply|history <file.nero>\n"
+              << "       omen [--context C] [--name N] [--environment ENV] rollback <file.nero> <version>\n";
     return 2;
 }
 
@@ -213,8 +261,12 @@ int main(int argc, char** argv) try {
     Args a;
     for (int i = 1; i < argc; i++) {
         std::string s = argv[i];
-        if ((s == "--context" || s == "--name") && i + 1 < argc)
-            (s == "--context" ? context : name) = argv[++i];
+        if ((s == "--context" || s == "--name" || s == "--environment") && i + 1 < argc) {
+            std::string value = argv[++i];
+            if (s == "--context") context = value;
+            else if (s == "--name") name = value;
+            else environment = value;
+        }
         else a.push_back(s);
     }
     if (a.size() < 2) return usage();
@@ -223,12 +275,29 @@ int main(int argc, char** argv) try {
     if (a.size() != (rollback ? 3u : 2u)) return usage();
     if (!rollback && cmd != "plan" && cmd != "apply" && cmd != "history") return usage();
     if (name.empty()) name = fs::path(file).stem();
+    if (!validContextName(context) || !validStateSegment(name)) {
+        std::cerr << "context must be a non-empty kubeconfig context name; app name must be 1–63 letters, numbers, dots, underscores, or hyphens, starting with a letter or number\n";
+        return 2;
+    }
+    if (!environment.empty()) {
+        if (!validStateSegment(environment)) {
+            std::cerr << "environment must be 1–63 letters, numbers, dots, underscores, or hyphens, starting with a letter or number\n";
+            return 2;
+        }
+        if (setenv("K8S_TARGET_ENV", environment.c_str(), 1) != 0) {
+            std::cerr << "could not set target environment\n";
+            return 2;
+        }
+    }
 
-    const char* env = getenv("OMEN_HOME");
+    const char* omenHome = getenv("OMEN_HOME");
     const char* home = getenv("HOME");
-    fs::path root = env ? fs::path(env) : fs::path(home ? home : ".") / ".omen";
-    fs::path dir = root / context / name;
-    fs::create_directories(dir);
+    fs::path root = omenHome ? fs::path(omenHome) : fs::path(home ? home : ".") / ".omen";
+    fs::path contextDir = root / contextStateSegment(context);
+    fs::path dir = contextDir / name;
+    privateDirectory(root, false);
+    privateDirectory(contextDir);
+    privateDirectory(dir);
 
     // Refuse to share state between two different configs
     std::string source = fs::weakly_canonical(file).string();
@@ -241,8 +310,18 @@ int main(int argc, char** argv) try {
 
     if (cmd != "plan") {
         int fd = open((dir / "lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (fd < 0) {
+            std::cerr << "could not open state lock for " << name << "\n";
+            return 2;
+        }
+        if (fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+            std::cerr << "could not secure state lock for " << name << "\n";
+            close(fd);
+            return 2;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
             std::cerr << "another omen run holds the lock for " << name << "\n";
+            close(fd);
             return 2;
         }
     }
